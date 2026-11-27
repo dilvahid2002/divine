@@ -16,6 +16,8 @@ import {
 
 import { db } from '../firebase'
 
+import { clearRememberedUser } from './authStorage'
+
 interface HomePageProps {
   user: {
     name: string
@@ -2011,6 +2013,9 @@ function HomePage({
   const handleLogout = () => {
     setShowUserMenu(false)
 
+    // Forget the saved "Remember me" login
+    clearRememberedUser()
+
     window.location.href = '/'
   }
 
@@ -2412,6 +2417,9 @@ function HomePage({
 
         {/* =================================================
             DEPARTMENT GRID
+
+            Departments the user has no role for are not
+            rendered at all.
             ================================================= */}
 
         <div className="department-grid">
@@ -2420,54 +2428,53 @@ function HomePage({
               SALES
               ================================================= */}
 
-          {(() => {
-            const role = 'Sales'
+          {hasRole('Sales') &&
+            (() => {
+              const role = 'Sales'
 
-            const isActive =
-              isDepartmentActive(
-                role,
+              const isActive =
+                isDepartmentActive(
+                  role,
+                )
+
+              return (
+
+                <button
+                  key={role}
+                  type="button"
+                  className={`department-card ${
+                    isActive
+                      ? 'active'
+                      : 'disabled'
+                  }`}
+                  disabled={
+                    !isActive
+                  }
+                  onClick={() =>
+                    handleDepartmentClick(
+                      role,
+                    )
+                  }
+                >
+
+                  <div className="department-icon">
+                    {role.charAt(0)}
+                  </div>
+
+                  <div className="department-name">
+                    {role}
+                  </div>
+
+                  <div className="department-status">
+                    {isActive
+                      ? 'Available'
+                      : 'Duty Required'}
+                  </div>
+
+                </button>
+
               )
-
-            return (
-
-              <button
-                key={role}
-                type="button"
-                className={`department-card ${
-                  isActive
-                    ? 'active'
-                    : 'disabled'
-                }`}
-                disabled={
-                  !isActive
-                }
-                onClick={() =>
-                  handleDepartmentClick(
-                    role,
-                  )
-                }
-              >
-
-                <div className="department-icon">
-                  {role.charAt(0)}
-                </div>
-
-                <div className="department-name">
-                  {role}
-                </div>
-
-                <div className="department-status">
-                  {isActive
-                    ? 'Available'
-                    : hasRole(role)
-                      ? 'Duty Required'
-                      : 'No Access'}
-                </div>
-
-              </button>
-
-            )
-          })()}
+            })()}
 
           {/* =================================================
               SALES STATISTICS
@@ -2508,62 +2515,62 @@ function HomePage({
               LIVE PRODUCTION
               ================================================= */}
 
-          {(() => {
-            const role =
-              'Live Production'
+          {hasRole('Live Production') &&
+            (() => {
+              const role =
+                'Live Production'
 
-            const isActive =
-              isDepartmentActive(
-                role,
+              const isActive =
+                isDepartmentActive(
+                  role,
+                )
+
+              return (
+
+                <button
+                  key={role}
+                  type="button"
+                  className={`department-card ${
+                    isActive
+                      ? 'active'
+                      : 'disabled'
+                  }`}
+                  disabled={
+                    !isActive
+                  }
+                  onClick={() =>
+                    handleDepartmentClick(
+                      role,
+                    )
+                  }
+                >
+
+                  <div className="department-icon">
+                    {role.charAt(0)}
+                  </div>
+
+                  <div className="department-name">
+                    {role}
+                  </div>
+
+                  <div className="department-status">
+                    {isActive
+                      ? 'Available'
+                      : 'Duty Required'}
+                  </div>
+
+                </button>
+
               )
-
-            return (
-
-              <button
-                key={role}
-                type="button"
-                className={`department-card ${
-                  isActive
-                    ? 'active'
-                    : 'disabled'
-                }`}
-                disabled={
-                  !isActive
-                }
-                onClick={() =>
-                  handleDepartmentClick(
-                    role,
-                  )
-                }
-              >
-
-                <div className="department-icon">
-                  {role.charAt(0)}
-                </div>
-
-                <div className="department-name">
-                  {role}
-                </div>
-
-                <div className="department-status">
-                  {isActive
-                    ? 'Available'
-                    : hasRole(role)
-                      ? 'Duty Required'
-                      : 'No Access'}
-                </div>
-
-              </button>
-
-            )
-          })()}
+            })()}
 
           {/* =================================================
               OTHER DEPARTMENTS
 
-              Each card is wrapped in a div so the red pending
-              badge stays fully visible even when the card
-              itself is greyed out (duty not started).
+              Only departments the user has a role for are
+              shown. Each card is wrapped in a div so the red
+              pending badge stays fully visible even when the
+              card itself is greyed out (duty not started).
 
               Badges:
               - To Do List  -> my pending tasks
@@ -2575,7 +2582,8 @@ function HomePage({
           {availableRoles
             .filter(
               (role) =>
-                role !== 'Sales',
+                role !== 'Sales' &&
+                hasRole(role),
             )
             .map((role) => {
 
@@ -2627,9 +2635,7 @@ function HomePage({
                     <div className="department-status">
                       {isActive
                         ? 'Available'
-                        : hasRole(role)
-                          ? 'Duty Required'
-                          : 'No Access'}
+                        : 'Duty Required'}
                     </div>
 
                   </button>

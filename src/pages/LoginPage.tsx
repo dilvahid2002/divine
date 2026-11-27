@@ -6,8 +6,12 @@ import {
   where,
 } from 'firebase/firestore'
 import { db } from '../firebase'
+import {
+  clearRememberedUser,
+  saveRememberedUser,
+} from './authStorage'
 import './LoginPage.css'
-
+import './login-remember.css'
 interface LoggedInUser {
   name: string
   username: string
@@ -22,8 +26,23 @@ interface LoginPageProps {
 function LoginPage({ onLogin }: LoginPageProps) {
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
+  const [rememberMe, setRememberMe] = useState(false)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
+
+  /*
+   * Saves the login in this browser when "Remember me" is
+   * checked. Otherwise any old saved login is removed.
+   */
+  const completeLogin = (user: LoggedInUser) => {
+    if (rememberMe) {
+      saveRememberedUser(user)
+    } else {
+      clearRememberedUser()
+    }
+
+    onLogin(user)
+  }
 
   const handleSubmit = async (
     event: React.FormEvent<HTMLFormElement>,
@@ -36,7 +55,7 @@ function LoginPage({ onLogin }: LoginPageProps) {
     try {
       // Admin account
       if (username === 'admin' && password === 'admin') {
-        onLogin({
+        completeLogin({
           name: 'Administrator',
           username: 'admin',
           password: 'admin',
@@ -71,7 +90,7 @@ function LoginPage({ onLogin }: LoginPageProps) {
       }
 
       // Successful login
-      onLogin({
+      completeLogin({
         name: userData.name,
         username: userData.username,
         password: userData.password,
@@ -131,6 +150,22 @@ function LoginPage({ onLogin }: LoginPageProps) {
               autoComplete="current-password"
               disabled={loading}
             />
+          </div>
+
+          <div className="remember-me">
+            <input
+              id="remember-me"
+              type="checkbox"
+              checked={rememberMe}
+              onChange={(event) =>
+                setRememberMe(event.target.checked)
+              }
+              disabled={loading}
+            />
+
+            <label htmlFor="remember-me">
+              Remember me
+            </label>
           </div>
 
           {error && (

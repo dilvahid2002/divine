@@ -1,4 +1,3 @@
-
 import { useState } from 'react'
 import type { ReactNode } from 'react'
 
@@ -8,7 +7,7 @@ import {
   Route,
   Navigate,
 } from 'react-router-dom'
-
+import { loadRememberedUser } from './pages/authStorage'
 import LoginPage from './pages/LoginPage'
 import UserManager from './pages/UserManager'
 import HomePage from './pages/HomePage'
@@ -100,7 +99,14 @@ function DepartmentRoute({
 
 
 function App() {
-  const [currentUser, setCurrentUser] = useState<User | null>(null)
+  /*
+   * Starts with the saved login (if "Remember me" was
+   * checked), so a refresh keeps the user signed in on
+   * the same page.
+   */
+  const [currentUser, setCurrentUser] = useState<User | null>(
+    () => loadRememberedUser(),
+  )
 
   const handleLogin = (user: User) => {
     setCurrentUser(user)
