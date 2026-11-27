@@ -1,4 +1,4 @@
-  import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
     import {
     useLocation,
     useNavigate,
@@ -12,8 +12,12 @@
       query,
       runTransaction,
       serverTimestamp,
-      updateDoc,
+      Timestamp,
       where,
+    } from 'firebase/firestore'
+    import type {
+      DocumentReference,
+      Transaction,
     } from 'firebase/firestore'
     import { db } from '../../firebase'
     import './Department.css'
@@ -43,6 +47,8 @@
       qty: string
       price: string
       remarks: string
+      /* Set only when the item was picked from the price list */
+      itemCode?: string
     }
 
     interface Designer {
@@ -67,6 +73,321 @@
       Kalpetta: 'KPT',
       Kondotty: 'KDY',
       'Sulthan Bathery': 'SBY',
+    }
+
+    /* =========================================
+      PRICE LIST + STOCK CHECK (settings)
+
+      PRICE_LIST_RATE_FIELD decides which column of the
+      "priceList" collection fills the Price field.
+      Options: 'retailRate' | 'mrp' | 'silverAgency' |
+               'goldenAgency' | 'platinumAgency'
+
+      Stock is read from the collections written by the
+      Stock Report page. Branches missing here (Kondotty)
+      have no stock data, so no stock check is done.
+    ========================================== */
+
+    const PRICE_LIST_RATE_FIELD:
+      | 'retailRate'
+      | 'mrp'
+      | 'silverAgency'
+      | 'goldenAgency'
+      | 'platinumAgency' = 'retailRate'
+
+    const STOCK_COLLECTION_BY_BRANCH: Partial<
+      Record<Branch, string>
+    > = {
+      Kalpetta: 'stockKalpetta',
+      'Sulthan Bathery': 'stockBathery',
+    }
+
+    const STOCK_META_ID_BY_BRANCH: Partial<
+      Record<Branch, string>
+    > = {
+      Kalpetta: 'kalpetta',
+      'Sulthan Bathery': 'bathery',
+    }
+
+    const STOCK_BRANCHES = Object.keys(
+      STOCK_COLLECTION_BY_BRANCH,
+    ) as Branch[]
+
+    const MAX_SUGGESTIONS = 8
+
+    interface PriceEntry {
+      itemCode: string
+      name: string
+      batchCode: string
+      price: string
+      searchText: string
+    }
+
+    type StockInfo =
+      | { status: 'loading' }
+      | { status: 'found'; stock: number }
+      | { status: 'missing' }
+      | { status: 'error' }
+
+    const parsePrice = (value: unknown): string => {
+      const parsed = Number(
+        String(value ?? '')
+          .replace(/,/g, '')
+          .trim(),
+      )
+
+      return Number.isFinite(parsed) && parsed > 0
+        ? String(parsed)
+        : ''
+    }
+
+    const stockKey = (
+      branchName: string,
+      itemCode: string,
+    ) => `${branchName}|${itemCode}`
+
+    const formatStockNumber = (value: number) =>
+      new Intl.NumberFormat('en-IN', {
+        maximumFractionDigits: 2,
+      }).format(value)
+
+    /* =========================================
+      STOCK DEDUCTION
+
+      Saving a job order reduces the stock of every item
+      that was picked from the price list. What was taken
+      is saved on the order (stockDeductions) so editing
+      the order can put the old quantities back first.
+    ========================================== */
+
+    interface StockDeduction {
+      branch: Branch
+      itemCode: string
+      qty: number
+    }
+
+    interface PreviousDeductions {
+      items: StockDeduction[]
+      at: Date | null
+    }
+
+    const NO_PREVIOUS_DEDUCTIONS: PreviousDeductions = {
+      items: [],
+      at: null,
+    }
+
+    const stockRef = (
+      stockBranch: Branch,
+      itemCode: string,
+    ) => {
+      const collectionName =
+        STOCK_COLLECTION_BY_BRANCH[stockBranch]
+
+      return collectionName
+        ? doc(
+            db,
+            collectionName,
+            encodeURIComponent(itemCode),
+          )
+        : null
+    }
+
+    // Quantity to put back when an order is edited. Nothing is
+    // put back if the branch's stock list was uploaded AFTER the
+    // deduction, because the new upload is already the truth.
+    const restoreAmount = (
+      previous: PreviousDeductions,
+      stockBranch: Branch,
+      itemCode: string,
+      uploadedAt: Date | null,
+    ) => {
+      if (
+        previous.at &&
+        uploadedAt &&
+        uploadedAt > previous.at
+      ) {
+        return 0
+      }
+
+      return previous.items
+        .filter(
+          (entry) =>
+            entry.branch === stockBranch &&
+            entry.itemCode === itemCode,
+        )
+        .reduce((sum, entry) => sum + entry.qty, 0)
+    }
+
+    const readStockSnapshot = async (codes: string[]) => {
+      const stock = new Map<string, number | null>()
+      const uploadedAt: Partial<
+        Record<Branch, Date | null>
+      > = {}
+
+      await Promise.all(
+        STOCK_BRANCHES.flatMap((stockBranch) => {
+          const tasks: Promise<void>[] = codes.map(
+            async (code) => {
+              const ref = stockRef(stockBranch, code)
+
+              if (!ref) {
+                return
+              }
+
+              const snapshot = await getDoc(ref)
+
+              stock.set(
+                stockKey(stockBranch, code),
+                snapshot.exists()
+                  ? Number(snapshot.data().stock) || 0
+                  : null,
+              )
+            },
+          )
+
+          const metaId =
+            STOCK_META_ID_BY_BRANCH[stockBranch]
+
+          if (metaId) {
+            tasks.push(
+              (async () => {
+                const meta = await getDoc(
+                  doc(db, 'stockUploadMeta', metaId),
+                )
+
+                const updated = meta.exists()
+                  ? meta.data().lastUpdated?.toDate?.()
+                  : null
+
+                uploadedAt[stockBranch] =
+                  updated instanceof Date ? updated : null
+              })(),
+            )
+          }
+
+          return tasks
+        }),
+      )
+
+      return { stock, uploadedAt }
+    }
+
+    // Runs inside a Firestore transaction: reads the CURRENT
+    // stock, puts back the previous deduction (edit mode),
+    // takes the planned quantity (never below 0) and returns
+    // what was really taken. Call apply() after all reads.
+    const prepareStockTransaction = async (
+      transaction: Transaction,
+      plan: StockDeduction[],
+      previous: PreviousDeductions,
+    ) => {
+      const targets = new Map<
+        string,
+        { stockBranch: Branch; code: string }
+      >()
+
+      ;[...plan, ...previous.items].forEach((entry) => {
+        targets.set(
+          stockKey(entry.branch, entry.itemCode),
+          {
+            stockBranch: entry.branch,
+            code: entry.itemCode,
+          },
+        )
+      })
+
+      const uploadedAt: Partial<
+        Record<Branch, Date | null>
+      > = {}
+
+      for (const stockBranch of new Set(
+        previous.items.map((entry) => entry.branch),
+      )) {
+        const metaId =
+          STOCK_META_ID_BY_BRANCH[stockBranch]
+
+        if (!metaId) {
+          continue
+        }
+
+        const meta = await transaction.get(
+          doc(db, 'stockUploadMeta', metaId),
+        )
+
+        const updated = meta.exists()
+          ? meta.data().lastUpdated?.toDate?.()
+          : null
+
+        uploadedAt[stockBranch] =
+          updated instanceof Date ? updated : null
+      }
+
+      const writes: {
+        ref: DocumentReference
+        stock: number
+      }[] = []
+
+      const actual: StockDeduction[] = []
+
+      for (const { stockBranch, code } of targets.values()) {
+        const ref = stockRef(stockBranch, code)
+
+        if (!ref) {
+          continue
+        }
+
+        const snapshot = await transaction.get(ref)
+
+        if (!snapshot.exists()) {
+          continue
+        }
+
+        const current =
+          Number(snapshot.data().stock) || 0
+
+        const available =
+          current +
+          restoreAmount(
+            previous,
+            stockBranch,
+            code,
+            uploadedAt[stockBranch] ?? null,
+          )
+
+        const wanted = plan
+          .filter(
+            (entry) =>
+              entry.branch === stockBranch &&
+              entry.itemCode === code,
+          )
+          .reduce((sum, entry) => sum + entry.qty, 0)
+
+        const taken = Math.min(wanted, available)
+        const next = available - taken
+
+        if (taken > 0) {
+          actual.push({
+            branch: stockBranch,
+            itemCode: code,
+            qty: taken,
+          })
+        }
+
+        if (next !== current) {
+          writes.push({ ref, stock: next })
+        }
+      }
+
+      return {
+        actual,
+        apply: () => {
+          writes.forEach((write) => {
+            transaction.update(write.ref, {
+              stock: write.stock,
+            })
+          })
+        },
+      }
     }
 
     function JobOrder({ user }: JobOrderProps) {
@@ -100,6 +421,10 @@
           statuses: Record<string, string>
           officeInfo: Record<string, unknown>
         }>({ statuses: {}, officeInfo: {} })
+
+      // Stock taken by this order when it was last saved
+      const [originalDeductions, setOriginalDeductions] =
+        useState<PreviousDeductions>(NO_PREVIOUS_DEDUCTIONS)
 
       /* =========================================
         BRANCH
@@ -143,6 +468,254 @@
 
       const [items, setItems] =
         useState<Item[]>([])
+
+
+      /* =========================================
+        PRICE LIST (for item search + auto price)
+      ========================================== */
+
+      const [priceList, setPriceList] =
+        useState<PriceEntry[]>([])
+
+      const [activeSuggestRow, setActiveSuggestRow] =
+        useState<number | null>(null)
+
+      useEffect(() => {
+        let cancelled = false
+
+        const loadPriceList = async () => {
+          try {
+            const snapshot = await getDocs(
+              collection(db, 'priceList'),
+            )
+
+            if (cancelled) {
+              return
+            }
+
+            const seen = new Set<string>()
+            const entries: PriceEntry[] = []
+
+            snapshot.docs.forEach((document) => {
+              const data = document.data()
+
+              const name = String(
+                data.itemname ?? '',
+              ).trim()
+
+              if (!name) {
+                return
+              }
+
+              const itemCode = String(
+                data.itemcode ?? '',
+              ).trim()
+
+              // The same item can appear once per batch;
+              // keep a single entry per item.
+              const dedupeKey =
+                itemCode || name.toLowerCase()
+
+              if (seen.has(dedupeKey)) {
+                return
+              }
+
+              seen.add(dedupeKey)
+
+              const batchCode = String(
+                data.batchCode ?? '',
+              ).trim()
+
+              entries.push({
+                itemCode,
+                name,
+                batchCode,
+                price: parsePrice(
+                  data[PRICE_LIST_RATE_FIELD],
+                ),
+                searchText:
+                  `${name} ${itemCode} ${batchCode}`.toLowerCase(),
+              })
+            })
+
+            entries.sort((a, b) =>
+              a.name.localeCompare(b.name),
+            )
+
+            setPriceList(entries)
+          } catch (error) {
+            // Not fatal: items can still be typed manually.
+            console.error(
+              'Error loading price list:',
+              error,
+            )
+          }
+        }
+
+        loadPriceList()
+
+        return () => {
+          cancelled = true
+        }
+      }, [])
+
+
+      /* =========================================
+        STOCK CHECK
+      ========================================== */
+
+      const [stockInfo, setStockInfo] =
+        useState<Record<string, StockInfo>>({})
+
+      const [stockUpdated, setStockUpdated] =
+        useState<Record<string, string>>({})
+
+      const requestedStock =
+        useRef<Set<string>>(new Set())
+
+      const requestedStockMeta =
+        useRef<Set<string>>(new Set())
+
+      // Stock of every item picked from the price list is read
+      // for EVERY branch that has stock data, so other branches'
+      // counts can be shown next to the selected branch.
+      useEffect(() => {
+        const codes = Array.from(
+          new Set(
+            items
+              .map((item) => item.itemCode)
+              .filter((code): code is string =>
+                Boolean(code),
+              ),
+          ),
+        )
+
+        if (codes.length === 0) {
+          return
+        }
+
+        STOCK_BRANCHES.forEach((stockBranch) => {
+          const collectionName =
+            STOCK_COLLECTION_BY_BRANCH[stockBranch]
+
+          if (!collectionName) {
+            return
+          }
+
+          // When this branch's stock list was last uploaded
+          if (
+            !requestedStockMeta.current.has(stockBranch)
+          ) {
+            requestedStockMeta.current.add(stockBranch)
+
+            const metaId =
+              STOCK_META_ID_BY_BRANCH[stockBranch]
+
+            if (metaId) {
+              getDoc(doc(db, 'stockUploadMeta', metaId))
+                .then((metaSnapshot) => {
+                  const updated = metaSnapshot.exists()
+                    ? metaSnapshot
+                        .data()
+                        .lastUpdated?.toDate?.()
+                    : null
+
+                  if (updated instanceof Date) {
+                    setStockUpdated((previous) => ({
+                      ...previous,
+                      [stockBranch]:
+                        updated.toLocaleString('en-IN', {
+                          day: '2-digit',
+                          month: 'short',
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        }),
+                    }))
+                  }
+                })
+                .catch((error) => {
+                  console.error(
+                    'Error loading stock update time:',
+                    error,
+                  )
+                })
+            }
+          }
+
+          codes.forEach((code) => {
+            const key = stockKey(stockBranch, code)
+
+            if (requestedStock.current.has(key)) {
+              return
+            }
+
+            requestedStock.current.add(key)
+
+            setStockInfo((previous) => ({
+              ...previous,
+              [key]: { status: 'loading' },
+            }))
+
+            getDoc(
+              doc(
+                db,
+                collectionName,
+                encodeURIComponent(code),
+              ),
+            )
+              .then((stockSnapshot) => {
+                const next: StockInfo =
+                  stockSnapshot.exists()
+                    ? {
+                        status: 'found',
+                        stock:
+                          Number(
+                            stockSnapshot.data().stock,
+                          ) || 0,
+                      }
+                    : { status: 'missing' }
+
+                setStockInfo((previous) => ({
+                  ...previous,
+                  [key]: next,
+                }))
+              })
+              .catch((error) => {
+                console.error(
+                  'Error checking stock:',
+                  error,
+                )
+
+                requestedStock.current.delete(key)
+
+                setStockInfo((previous) => ({
+                  ...previous,
+                  [key]: { status: 'error' },
+                }))
+              })
+          })
+        })
+      }, [items])
+
+      // Total quantity required per item (all rows combined)
+      const requiredByCode = useMemo(() => {
+        const totals = new Map<string, number>()
+
+        items.forEach((item) => {
+          if (!item.itemCode) {
+            return
+          }
+
+          const qty = Number(item.qty) || 0
+
+          totals.set(
+            item.itemCode,
+            (totals.get(item.itemCode) ?? 0) + qty,
+          )
+        })
+
+        return totals
+      }, [items])
 
 
       /* =========================================
@@ -436,6 +1009,9 @@
                       qty: String(item.qty ?? ''),
                       price: String(item.price ?? ''),
                       remarks: String(item.remarks ?? ''),
+                      ...(item.itemCode
+                        ? { itemCode: String(item.itemCode) }
+                        : {}),
                     }),
                   )
                 : [],
@@ -453,6 +1029,35 @@
             setOriginalOrder({
               statuses: data.statuses ?? {},
               officeInfo: office,
+            })
+
+            const deductedAt =
+              data.stockDeductedAt?.toDate?.()
+
+            setOriginalDeductions({
+              items: Array.isArray(data.stockDeductions)
+                ? data.stockDeductions
+                    .filter(
+                      (entry: Partial<StockDeduction>) =>
+                        entry &&
+                        typeof entry.itemCode === 'string' &&
+                        BRANCHES.includes(
+                          entry.branch as Branch,
+                        ) &&
+                        Number(entry.qty) > 0,
+                    )
+                    .map(
+                      (entry: StockDeduction) => ({
+                        branch: entry.branch,
+                        itemCode: entry.itemCode,
+                        qty: Number(entry.qty),
+                      }),
+                    )
+                : [],
+              at:
+                deductedAt instanceof Date
+                  ? deductedAt
+                  : null,
             })
           } catch (error) {
             console.error(
@@ -531,6 +1136,217 @@
             ),
         )
       }
+      /* =========================================
+        ITEM NAME: typing + price list search
+      ========================================== */
+
+      // Typing a different name unlinks the item from the
+      // price list, so stale stock info is never shown.
+      const handleNameChange = (
+        index: number,
+        value: string,
+      ) => {
+        setItems((previousItems) =>
+          previousItems.map((item, itemIndex) => {
+            if (itemIndex !== index) {
+              return item
+            }
+
+            const { itemCode: _unlinked, ...rest } = item
+
+            return { ...rest, name: value }
+          }),
+        )
+      }
+
+      const handlePickPriceItem = (
+        index: number,
+        entry: PriceEntry,
+      ) => {
+        setItems((previousItems) =>
+          previousItems.map((item, itemIndex) => {
+            if (itemIndex !== index) {
+              return item
+            }
+
+            const { itemCode: _unlinked, ...rest } = item
+
+            return {
+              ...rest,
+              name: entry.name,
+              price: entry.price || item.price,
+              ...(entry.itemCode
+                ? { itemCode: entry.itemCode }
+                : {}),
+            }
+          }),
+        )
+
+        setActiveSuggestRow(null)
+      }
+
+      const getSuggestions = (item: Item): PriceEntry[] => {
+        const text = item.name.trim().toLowerCase()
+
+        if (!text || item.itemCode) {
+          return []
+        }
+
+        const tokens = text.split(/\s+/)
+        const matches: PriceEntry[] = []
+
+        for (const entry of priceList) {
+          if (
+            tokens.every((token) =>
+              entry.searchText.includes(token),
+            )
+          ) {
+            matches.push(entry)
+
+            if (matches.length >= MAX_SUGGESTIONS) {
+              break
+            }
+          }
+        }
+
+        return matches
+      }
+
+      const renderStockNote = (item: Item) => {
+        if (!item.itemCode) {
+          return null
+        }
+
+        const code = item.itemCode
+
+        const noteStyle = {
+          marginTop: '4px',
+          fontSize: '12px',
+          color: '#667085',
+        }
+
+        const infos = STOCK_BRANCHES.map((stockBranch) => ({
+          branch: stockBranch,
+          info: stockInfo[stockKey(stockBranch, code)],
+        }))
+
+        if (
+          infos.some(
+            ({ info }) => !info || info.status === 'loading',
+          )
+        ) {
+          return (
+            <div style={noteStyle}>
+              Checking stock...
+            </div>
+          )
+        }
+
+        const required = requiredByCode.get(code) ?? 0
+
+        // Selected branch (only if it has stock data)
+        const selected = infos.find(
+          ({ branch: stockBranch }) =>
+            stockBranch === branch,
+        )
+
+        const showWarning =
+          selected?.info?.status === 'found' &&
+          required > selected.info.stock
+
+        const otherBranchesWithEnough = infos.filter(
+          ({ branch: stockBranch, info }) =>
+            stockBranch !== branch &&
+            info?.status === 'found' &&
+            info.stock >= required,
+        )
+
+        const rows = items.filter(
+          (other) => other.itemCode === code,
+        ).length
+
+        const updatedTitle = STOCK_BRANCHES.filter(
+          (stockBranch) => stockUpdated[stockBranch],
+        )
+          .map(
+            (stockBranch) =>
+              `${stockBranch} stock as of ${stockUpdated[stockBranch]}`,
+          )
+          .join(' | ')
+
+        return (
+          <>
+            {showWarning &&
+              selected?.info?.status === 'found' && (
+                <div
+                  role="alert"
+                  style={{
+                    marginTop: '4px',
+                    padding: '4px 8px',
+                    borderRadius: '6px',
+                    background: '#fef3f2',
+                    color: '#b42318',
+                    fontSize: '12px',
+                    fontWeight: 600,
+                  }}
+                >
+                  ⚠ Not enough stock at {branch}:{' '}
+                  {formatStockNumber(required)} required
+                  {rows > 1 ? ' (all rows)' : ''}, only{' '}
+                  {formatStockNumber(selected.info.stock)}{' '}
+                  available.
+                  {otherBranchesWithEnough.length > 0 &&
+                    ` Available at ${otherBranchesWithEnough
+                      .map(({ branch: other, info }) =>
+                        info?.status === 'found'
+                          ? `${other} (${formatStockNumber(info.stock)})`
+                          : other,
+                      )
+                      .join(', ')}.`}
+                </div>
+              )}
+
+            <div style={noteStyle} title={updatedTitle}>
+              Stock:{' '}
+              {infos.map(
+                ({ branch: stockBranch, info }, index) => {
+                  const text =
+                    info?.status === 'found'
+                      ? formatStockNumber(info.stock)
+                      : info?.status === 'missing'
+                        ? 'not listed'
+                        : 'unavailable'
+
+                  return (
+                    <span key={stockBranch}>
+                      {index > 0 ? ' · ' : ''}
+                      <span
+                        style={{
+                          fontWeight:
+                            stockBranch === branch
+                              ? 700
+                              : 400,
+                        }}
+                      >
+                        {stockBranch}: {text}
+                      </span>
+                    </span>
+                  )
+                },
+              )}
+              {branch && !selected && (
+                <span>
+                  {' '}
+                  · No stock data for {branch}
+                </span>
+              )}
+            </div>
+          </>
+        )
+      }
+
+
+
 
 
       /* =========================================
@@ -567,6 +1383,155 @@
       /* =========================================
         CREATE JOB ORDER
       ========================================== */
+
+      /* =========================================
+        STOCK PLAN
+
+        Works out how much to take from which branch.
+        If the order's branch is short and another branch
+        has the item, the user is asked whether to take the
+        missing quantity from the other branch as well.
+        Kondotty has no stock data, so nothing is deducted
+        for Kondotty orders.
+      ========================================== */
+
+      const prepareStockPlan = async (): Promise<
+        StockDeduction[]
+      > => {
+        if (
+          !branch ||
+          !STOCK_COLLECTION_BY_BRANCH[branch]
+        ) {
+          return []
+        }
+
+        const codes = new Set<string>()
+
+        requiredByCode.forEach((qty, code) => {
+          if (qty > 0) {
+            codes.add(code)
+          }
+        })
+
+        originalDeductions.items.forEach((entry) => {
+          codes.add(entry.itemCode)
+        })
+
+        if (codes.size === 0) {
+          return []
+        }
+
+        const { stock, uploadedAt } =
+          await readStockSnapshot(Array.from(codes))
+
+        // Current stock + what this order already took
+        // (edit mode), or null if not in the stock list
+        const availableAt = (
+          stockBranch: Branch,
+          code: string,
+        ): number | null => {
+          const current = stock.get(
+            stockKey(stockBranch, code),
+          )
+
+          if (current === null || current === undefined) {
+            return null
+          }
+
+          return (
+            current +
+            restoreAmount(
+              originalDeductions,
+              stockBranch,
+              code,
+              uploadedAt[stockBranch] ?? null,
+            )
+          )
+        }
+
+        const selectedTakes: StockDeduction[] = []
+        const otherTakes: StockDeduction[] = []
+        const lines: string[] = []
+
+        requiredByCode.forEach((need, code) => {
+          if (need <= 0) {
+            return
+          }
+
+          const have = availableAt(branch, code) ?? 0
+          const fromSelected = Math.min(need, have)
+
+          if (fromSelected > 0) {
+            selectedTakes.push({
+              branch,
+              itemCode: code,
+              qty: fromSelected,
+            })
+          }
+
+          let shortfall = need - fromSelected
+
+          if (shortfall <= 0) {
+            return
+          }
+
+          const itemName =
+            items.find((item) => item.itemCode === code)
+              ?.name || code
+
+          const parts: string[] = []
+
+          STOCK_BRANCHES.filter(
+            (stockBranch) => stockBranch !== branch,
+          ).forEach((stockBranch) => {
+            if (shortfall <= 0) {
+              return
+            }
+
+            const other =
+              availableAt(stockBranch, code) ?? 0
+
+            const take = Math.min(shortfall, other)
+
+            if (take > 0) {
+              otherTakes.push({
+                branch: stockBranch,
+                itemCode: code,
+                qty: take,
+              })
+
+              parts.push(
+                `${formatStockNumber(take)} from ${stockBranch} (has ${formatStockNumber(other)})`,
+              )
+
+              shortfall -= take
+            }
+          })
+
+          if (parts.length > 0) {
+            lines.push(
+              `• ${itemName}: need ${formatStockNumber(need)}, ${branch} has ${formatStockNumber(have)} → take ${parts.join(' + ')}`,
+            )
+          }
+        })
+
+        if (otherTakes.length === 0) {
+          return selectedTakes
+        }
+
+        const useOtherBranch = window.confirm(
+          `Not enough stock at ${branch}:\n\n` +
+            `${lines.join('\n')}\n\n` +
+            'Do you want to use stock from the other branch as well?\n\n' +
+            "OK = Yes, reduce the other branch's stock too\n" +
+            `Cancel = No, use only ${branch} stock`,
+        )
+
+        return useOtherBranch
+          ? [...selectedTakes, ...otherTakes]
+          : selectedTakes
+      }
+
 
       const handleSubmit = async (
         event: React.FormEvent<HTMLFormElement>,
@@ -741,9 +1706,25 @@
           }
 
           try {
-            await updateDoc(
+            const stockPlan = await prepareStockPlan()
+
+            await runTransaction(
+              db,
+              async (transaction) => {
+            // Reads first: put back the old stock deduction and
+            // take the new one, then write everything together.
+            const stockTx = await prepareStockTransaction(
+              transaction,
+              stockPlan,
+              originalDeductions,
+            )
+
+            transaction.update(
               doc(db, 'job_orders', editId),
               {
+                stockDeductions: stockTx.actual,
+                stockDeductedAt: Timestamp.now(),
+
                 date,
                 expectedDeliveryDate,
 
@@ -792,6 +1773,10 @@
                   name: user.name,
                   username: user.username,
                 },
+              },
+            )
+
+            stockTx.apply()
               },
             )
 
@@ -844,12 +1829,22 @@
             collection(db, 'job_orders'),
           )
 
+          // Stock to take (asks about other branches if needed)
+          const stockPlan = await prepareStockPlan()
+
           let newOrderId = 1
 
           await runTransaction(
             db,
             async (transaction) => {
               const counterSnapshot = await transaction.get(counterRef)
+
+              // All reads must happen before any write
+              const stockTx = await prepareStockTransaction(
+                transaction,
+                stockPlan,
+                NO_PREVIOUS_DEDUCTIONS,
+              )
 
               if (!counterSnapshot.exists()) {
                 newOrderId = 1
@@ -1040,10 +2035,21 @@
                     CREATED AT
                   ========================== */
 
+                  /* =========================
+                    STOCK TAKEN BY THIS ORDER
+                  ========================== */
+
+                  stockDeductions: stockTx.actual,
+
+                  stockDeductedAt: Timestamp.now(),
+
+
                   createdAt:
                     serverTimestamp(),
                 },
               )
+
+              stockTx.apply()
             },
           )
 
@@ -1705,21 +2711,125 @@
                                   <input
                                     type="text"
                                     placeholder="Item name"
+                                    autoComplete="off"
                                     value={
                                       item.name
                                     }
+                                    onFocus={() =>
+                                      setActiveSuggestRow(
+                                        index,
+                                      )
+                                    }
+                                    onBlur={() =>
+                                      setActiveSuggestRow(
+                                        (previous) =>
+                                          previous === index
+                                            ? null
+                                            : previous,
+                                      )
+                                    }
+                                    onKeyDown={(
+                                      event,
+                                    ) => {
+                                      if (
+                                        event.key ===
+                                        'Escape'
+                                      ) {
+                                        setActiveSuggestRow(
+                                          null,
+                                        )
+                                      }
+                                    }}
                                     onChange={(
                                       event,
-                                    ) =>
-                                      handleItemChange(
+                                    ) => {
+                                      handleNameChange(
                                         index,
-                                        'name',
                                         event
                                           .target
                                           .value,
                                       )
-                                    }
+
+                                      setActiveSuggestRow(
+                                        index,
+                                      )
+                                    }}
                                   />
+
+                                  {activeSuggestRow ===
+                                    index &&
+                                    getSuggestions(item)
+                                      .length > 0 && (
+                                      <div
+                                        style={{
+                                          marginTop: '4px',
+                                          border:
+                                            '1px solid #d0d5dd',
+                                          borderRadius: '8px',
+                                          background: '#fff',
+                                          overflow: 'hidden',
+                                        }}
+                                      >
+                                        {getSuggestions(
+                                          item,
+                                        ).map((entry) => (
+                                          <button
+                                            type="button"
+                                            key={`${entry.itemCode}-${entry.name}`}
+                                            onMouseDown={(
+                                              event,
+                                            ) => {
+                                              // keep focus so the
+                                              // click is not lost
+                                              event.preventDefault()
+
+                                              handlePickPriceItem(
+                                                index,
+                                                entry,
+                                              )
+                                            }}
+                                            style={{
+                                              display: 'block',
+                                              width: '100%',
+                                              textAlign: 'left',
+                                              padding:
+                                                '6px 10px',
+                                              border: 0,
+                                              borderBottom:
+                                                '1px solid #f2f4f7',
+                                              background:
+                                                'transparent',
+                                              cursor: 'pointer',
+                                              fontSize: '13px',
+                                            }}
+                                          >
+                                            <strong>
+                                              {entry.name}
+                                            </strong>
+
+                                            <span
+                                              style={{
+                                                display: 'block',
+                                                fontSize: '11px',
+                                                color: '#667085',
+                                              }}
+                                            >
+                                              {[
+                                                entry.itemCode,
+                                                entry.batchCode,
+                                                entry.price
+                                                  ? `₹${entry.price}`
+                                                  : 'no price',
+                                              ]
+                                                .filter(Boolean)
+                                                .join(' · ')}
+                                            </span>
+                                          </button>
+                                        ))}
+                                      </div>
+                                    )}
+
+                                  {renderStockNote(item)}
 
                                 </td>
 
@@ -2261,4 +3371,4 @@
       )
     }
 
-    export default JobOrder 
+    export default JobOrder
