@@ -1,5 +1,14 @@
 import { ChangeEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { collection, deleteDoc, doc, getDocs, serverTimestamp, setDoc } from 'firebase/firestore'
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  runTransaction,
+  serverTimestamp,
+  setDoc,
+} from 'firebase/firestore'
 import { db } from '../../firebase'
 import './PriceView.css'
 
@@ -8,6 +17,7 @@ import './PriceView.css'
 // =========================================
 
 type MomentoDoc = {
+  docId: string // actual Firestore document ID (may be a legacy, non-normalized ID)
   itemCode: string
   barcode: string
   imageUrl: string
@@ -23,14 +33,18 @@ type MomentoCard = MomentoDoc & {
   kalpettaStock: number
   batheryStock: number
   totalStock: number
+  isDuplicate: boolean
 }
 
 // =========================================
 // HELPERS
 // =========================================
 
-// Item codes are matched ignoring case and surrounding spaces.
+// Item codes are matched ignoring case and surrounding/inner spaces: "ABC" = "abc" = " Abc ".
 const normalizeCode = (value: string) => value.trim().toLowerCase()
+
+// Same item code (any case) => same document ID => Firestore can never hold two.
+const docIdFor = (code: string) => encodeURIComponent(normalizeCode(code))
 
 const slugify = (value: string) =>
   value
@@ -124,7 +138,7 @@ function MomentoView() {
   const [showForm, setShowForm] = useState(false)
   const [editingItem, setEditingItem] = useState<MomentoDoc | null>(null)
   const [saving, setSaving] = useState(false)
-  const [deletingItemCode, setDeletingItemCode] = useState('')
+  const [deletingDocId, setDeletingDocId] = useState('')
   const [formItemCode, setFormItemCode] = useState('')
   const [formBarcode, setFormBarcode] = useState('')
   const [formPrice, setFormPrice] = useState('')
@@ -157,6 +171,7 @@ function MomentoView() {
         momentoSnap.docs.map(d => {
           const data = d.data()
           return {
+            docId: d.id,
             itemCode: String(data.itemCode ?? ''),
             barcode: String(data.barcode ?? ''),
             imageUrl: String(data.imageUrl ?? ''),
@@ -222,6 +237,29 @@ function MomentoView() {
   }, [formFile])
 
   // =========================================
+  // DUPLICATE DETECTION
+  // =========================================
+
+  // Normalized codes that already exist in the list (any case).
+  const existingCodes = useMemo(
+    () => new Set(momentos.map(m => normalizeCode(m.itemCode))),
+    [momentos],
+  )
+
+  // Legacy duplicates already in the database (e.g. "ABC" and "abc" saved separately).
+  const duplicateCodes = useMemo(() => {
+    const counts = new Map<string, number>()
+    momentos.forEach(m => {
+      const key = normalizeCode(m.itemCode)
+      counts.set(key, (counts.get(key) ?? 0) + 1)
+    })
+    return new Set([...counts.entries()].filter(([, n]) => n > 1).map(([key]) => key))
+  }, [momentos])
+
+  // Live check inside the form (only when ADDING; edit mode keeps its own code).
+  const isDuplicate = !editingItem && !!formItemCode.trim() && existingCodes.has(normalizeCode(formItemCode))
+
+  // =========================================
   // JOIN MOMENTOS + PRICE + STOCK
   // =========================================
 
@@ -244,12 +282,13 @@ function MomentoView() {
           kalpettaStock,
           batheryStock,
           totalStock: kalpettaStock + batheryStock,
+          isDuplicate: duplicateCodes.has(key),
         }
       })
       .sort((a, b) =>
         a.itemCode.localeCompare(b.itemCode, undefined, { numeric: true, sensitivity: 'base' }),
       )
-  }, [momentos, prices, kalpetta, bathery])
+  }, [momentos, prices, kalpetta, bathery, duplicateCodes])
 
   const filteredCards = useMemo(() => {
     const query = search.trim().toLowerCase()
@@ -306,8 +345,9 @@ function MomentoView() {
     if (!confirmed) return
 
     try {
-      setDeletingItemCode(item.itemCode)
-      await deleteDoc(doc(db, 'momentos', encodeURIComponent(item.itemCode)))
+      setDeletingDocId(item.docId)
+      // Use the real document ID so legacy (non-normalized) documents can be deleted too.
+      await deleteDoc(doc(db, 'momentos', item.docId))
       await loadAll()
       setMessage(`Momento "${item.itemCode}" deleted.`)
       setMessageType('success')
@@ -316,7 +356,7 @@ function MomentoView() {
       setMessage(error instanceof Error ? error.message : 'Failed to delete momento.')
       setMessageType('error')
     } finally {
-      setDeletingItemCode('')
+      setDeletingDocId('')
     }
   }
 
@@ -460,23 +500,62 @@ function MomentoView() {
       return setFormError('Please choose an image.')
     }
 
+    // Adding: ID is the normalized code, so ABC / abc / Abc all point to the same document.
+    // Editing: keep the document's real ID (works for legacy documents too).
+    const targetDocId = editingItem ? editingItem.docId : docIdFor(itemCode)
+    const docRef = doc(db, 'momentos', targetDocId)
+
     try {
       setSaving(true)
 
-      // Keep the existing image during edits unless a replacement is selected.
+      // 1) Duplicate check BEFORE uploading, so no image is wasted on a rejected save.
+      if (!editingItem) {
+        // a) Local list (catches legacy documents saved under another-case ID)
+        const localDuplicate = momentos.find(
+          m => normalizeCode(m.itemCode) === normalizeCode(itemCode),
+        )
+        if (localDuplicate) {
+          return setFormError(
+            `Item code "${localDuplicate.itemCode}" already exists. Use Edit on that item instead.`,
+          )
+        }
+        // b) Fresh server check (the local list may be stale if someone else just added it)
+        const existing = await getDoc(docRef)
+        if (existing.exists()) {
+          return setFormError(
+            `Item code "${String(existing.data().itemCode ?? itemCode)}" already exists. Use Edit on that item instead.`,
+          )
+        }
+      }
+
+      // 2) Upload image (keeps existing image during edits unless a replacement is selected).
       const uploadedImage = formFile
         ? await uploadToCloudinary(formFile, itemCode)
         : null
 
-      // The document ID is based on the item code.
-      await setDoc(doc(db, 'momentos', encodeURIComponent(itemCode)), {
+      const payload = {
         itemCode,
         barcode: formBarcode.trim(),
         price: formPrice.trim(),
         imageUrl: uploadedImage?.url ?? editingItem?.imageUrl ?? '',
         imagePublicId: uploadedImage?.publicId ?? editingItem?.imagePublicId ?? '',
         updatedAt: serverTimestamp(),
-      })
+      }
+
+      // 3) Write.
+      if (editingItem) {
+        await setDoc(docRef, payload)
+      } else {
+        // Transaction closes the race window: if two users add the same code at the same
+        // moment, only the first one succeeds.
+        await runTransaction(db, async transaction => {
+          const snapshot = await transaction.get(docRef)
+          if (snapshot.exists()) {
+            throw new Error(`Item code "${itemCode}" already exists. Use Edit on that item instead.`)
+          }
+          transaction.set(docRef, payload)
+        })
+      }
 
       await loadAll()
       setShowForm(false)
@@ -518,6 +597,14 @@ function MomentoView() {
           </div>
         )}
 
+        {/* LEGACY DUPLICATE WARNING */}
+        {duplicateCodes.size > 0 && (
+          <div className="price-error-message">
+            {duplicateCodes.size} item code{duplicateCodes.size > 1 ? 's are' : ' is'} saved more than once
+            (different upper/lower case). Delete the extra copies marked "Duplicate".
+          </div>
+        )}
+
         {/* SEARCH */}
         <div className="price-toolbar">
           <div className="price-search">
@@ -543,13 +630,14 @@ function MomentoView() {
         ) : (
           <div className="momento-grid">
             {filteredCards.map(item => (
-              <article className="momento-card" key={item.itemCode}>
+              <article className="momento-card" key={item.docId}>
                 <div className="momento-photo">
                   {item.imageUrl ? (
                     <img src={optimizedUrl(item.imageUrl)} alt={item.name || item.itemCode} loading="lazy" />
                   ) : (
                     <span>No photo</span>
                   )}
+                  {item.isDuplicate && <span className="momento-dup-badge">Duplicate</span>}
                 </div>
                 <div className="momento-body">
                   {item.name && <p className="momento-name">{item.name}</p>}
@@ -567,21 +655,24 @@ function MomentoView() {
                       <dd className="momento-price">{formatPrice(item.price)}</dd>
                     </div>
                     <div>
-                      <dt>Stock</dt>
-                      <dd className={item.totalStock > 0 ? 'momento-stock' : 'momento-stock momento-stock-out'}>
-                        {formatNumber(item.totalStock)}
+                      <dt>Stock in Kalpetta</dt>
+                      <dd className={item.kalpettaStock > 0 ? 'momento-stock' : 'momento-stock momento-stock-out'}>
+                        {formatNumber(item.kalpettaStock)}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>Stock in Bathery</dt>
+                      <dd className={item.batheryStock > 0 ? 'momento-stock' : 'momento-stock momento-stock-out'}>
+                        {formatNumber(item.batheryStock)}
                       </dd>
                     </div>
                   </dl>
-                  <p className="momento-branches">
-                    Kalpetta {formatNumber(item.kalpettaStock)} · Bathery {formatNumber(item.batheryStock)}
-                  </p>
                   <div className="momento-card-actions">
                     <button
                       type="button"
                       className="momento-edit-button"
                       onClick={() => openEditForm(item)}
-                      disabled={saving || deletingItemCode === item.itemCode}
+                      disabled={saving || deletingDocId === item.docId}
                     >
                       Edit
                     </button>
@@ -589,9 +680,9 @@ function MomentoView() {
                       type="button"
                       className="momento-delete-button"
                       onClick={() => void handleDelete(item)}
-                      disabled={deletingItemCode === item.itemCode || saving}
+                      disabled={deletingDocId === item.docId || saving}
                     >
-                      {deletingItemCode === item.itemCode ? 'Deleting...' : 'Delete'}
+                      {deletingDocId === item.docId ? 'Deleting...' : 'Delete'}
                     </button>
                   </div>
                 </div>
@@ -650,7 +741,13 @@ function MomentoView() {
               )}
             </div>
 
-            {formMatch && (
+            {isDuplicate && (
+              <p className="momento-hint momento-hint-error">
+                This item code already exists (upper/lower case is ignored). Use Edit on the existing item instead.
+              </p>
+            )}
+
+            {formMatch && !isDuplicate && (
               <p className={formMatch.price || formMatch.inStock ? 'momento-hint' : 'momento-hint momento-hint-warn'}>
                 {formMatch.price
                   ? `Found in price list: ${formMatch.price.name} (${formatPrice(formMatch.price.price)})`
@@ -725,7 +822,7 @@ function MomentoView() {
               <button type="button" className="momento-cancel" onClick={closeForm} disabled={saving}>
                 Cancel
               </button>
-              <button type="submit" className="price-upload-button" disabled={saving}>
+              <button type="submit" className="price-upload-button" disabled={saving || isDuplicate}>
                 {saving ? 'Saving...' : editingItem ? 'Update Momento' : 'Save Momento'}
               </button>
             </div>
@@ -773,6 +870,7 @@ function MomentoView() {
           min-width: 0;
         }
         .momento-photo {
+          position: relative;
           aspect-ratio: 1 / 1;
           background: #f1f5f9;
           display: flex;
@@ -786,6 +884,17 @@ function MomentoView() {
           height: 100%;
           object-fit: cover;
           display: block;
+        }
+        .momento-dup-badge {
+          position: absolute;
+          top: 8px;
+          left: 8px;
+          background: #dc2626;
+          color: #fff;
+          font-size: 11px;
+          font-weight: 700;
+          padding: 3px 8px;
+          border-radius: 999px;
         }
         .momento-body { padding: 12px 14px 14px; }
         .momento-name {
@@ -897,6 +1006,7 @@ function MomentoView() {
         .momento-image-buttons { display: flex; gap: 8px; flex-wrap: wrap; }
         .momento-hint { margin: -6px 0 0; font-size: 12px; color: #047857; }
         .momento-hint-warn { color: #b45309; }
+        .momento-hint-error { color: #b91c1c; font-weight: 600; }
         .momento-form-actions { display: flex; justify-content: flex-end; gap: 10px; }
         .momento-card-actions {
           display: flex;
@@ -938,4 +1048,4 @@ function MomentoView() {
   )
 }
 
-export default MomentoView  
+export default MomentoView
