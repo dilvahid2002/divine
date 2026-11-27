@@ -3312,9 +3312,9 @@ function Sales({ user }: SalesProps) {
 
                   {editingOrder.items.map(
                     (item, index) => (
-                      <tr
-                        key={`${item.slNo}-${item.name}`}
-                      >
+    <tr
+      key={index}
+    > 
 
                         <td>
                           {item.slNo}
