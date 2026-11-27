@@ -1,4 +1,5 @@
 import { ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import Papa from 'papaparse'
 import {
   collection,
@@ -73,6 +74,7 @@ const formatUpdatedAt = (date: Date | null) =>
     : 'Never'
 
 function StockView() {
+  const navigate = useNavigate()
   const kalpettaInputRef = useRef<HTMLInputElement>(null)
   const batheryInputRef = useRef<HTMLInputElement>(null)
 
@@ -371,6 +373,20 @@ function StockView() {
               {loading ? 'Refreshing...' : 'Refresh Stock'}
             </button>
           </div>
+          <div className="stock-refresh-area">
+
+  {/* MOMETO Navigation Button */}
+  <button
+    type="button"
+    className="price-upload-button"
+    onClick={() => navigate('/departments/MomentoView')}
+  >
+    MOMETO
+  </button>
+
+  
+
+</div>
         </div>
 
         <div className="stock-branch-grid">
@@ -395,6 +411,7 @@ function StockView() {
                   hidden
                   onChange={event => void handleFileChange(branch, event)}
                 />
+                
                 <button
                   type="button"
                   className="price-upload-button stock-branch-upload"

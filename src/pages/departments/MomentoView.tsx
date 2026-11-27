@@ -1,0 +1,941 @@
+import { ChangeEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { collection, deleteDoc, doc, getDocs, serverTimestamp, setDoc } from 'firebase/firestore'
+import { db } from '../../firebase'
+import './PriceView.css'
+
+// =========================================
+// TYPES
+// =========================================
+
+type MomentoDoc = {
+  itemCode: string
+  barcode: string
+  imageUrl: string
+  imagePublicId: string
+  price?: string
+}
+
+type PriceInfo = { code: string; name: string; price: string }
+
+type MomentoCard = MomentoDoc & {
+  name: string
+  price: string
+  kalpettaStock: number
+  batheryStock: number
+  totalStock: number
+}
+
+// =========================================
+// HELPERS
+// =========================================
+
+// Item codes are matched ignoring case and surrounding spaces.
+const normalizeCode = (value: string) => value.trim().toLowerCase()
+
+const slugify = (value: string) =>
+  value
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/(^-|-$)/g, '')
+
+const formatNumber = (value: number) =>
+  new Intl.NumberFormat('en-IN', { maximumFractionDigits: 2 }).format(value)
+
+const formatPrice = (value: string) => {
+  const parsed = Number(value.replace(/,/g, ''))
+  if (!value || !Number.isFinite(parsed)) return '—'
+  return `₹${new Intl.NumberFormat('en-IN', { maximumFractionDigits: 2 }).format(parsed)}`
+}
+
+// Serves a smaller, auto-converted (WebP/AVIF) version of the Cloudinary image.
+const optimizedUrl = (url: string, width = 500) =>
+  url.includes('/upload/')
+    ? url.replace('/upload/', `/upload/f_auto,q_auto,w_${width}/`)
+    : url
+
+const MAX_IMAGE_MB = 5
+const MAX_DIMENSION = 1600
+
+// Phone photos are often 4-8 MB. Shrink to max 1600px JPEG before upload.
+async function shrinkImage(file: File): Promise<File> {
+  try {
+    const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' })
+    const scale = Math.min(1, MAX_DIMENSION / Math.max(bitmap.width, bitmap.height))
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.round(bitmap.width * scale)
+    canvas.height = Math.round(bitmap.height * scale)
+    canvas.getContext('2d')?.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
+    bitmap.close()
+
+    const blob = await new Promise<Blob | null>(resolve =>
+      canvas.toBlob(resolve, 'image/jpeg', 0.85),
+    )
+    if (!blob || blob.size >= file.size) return file
+    return new File([blob], file.name.replace(/\.[^.]+$/, '') + '.jpg', { type: 'image/jpeg' })
+  } catch {
+    return file
+  }
+}
+
+async function uploadToCloudinary(file: File, itemCode: string) {
+  const cloudName = import.meta.env.VITE_CLOUDINARY_CLOUD_NAME
+  const preset = import.meta.env.VITE_CLOUDINARY_UPLOAD_PRESET
+
+  if (!cloudName || !preset) {
+    throw new Error('Cloudinary is not configured. Check your .env file.')
+  }
+
+  const form = new FormData()
+  form.append('file', file)
+  form.append('upload_preset', preset)
+  // Image file name = item code (timestamp avoids clashes on unsigned uploads)
+  form.append('public_id', `${slugify(itemCode)}-${Date.now()}`)
+
+  const response = await fetch(
+    `https://api.cloudinary.com/v1_1/${cloudName}/image/upload`,
+    { method: 'POST', body: form },
+  )
+
+  if (!response.ok) {
+    throw new Error('Image upload failed. Check the Cloudinary preset (must be Unsigned).')
+  }
+
+  const data = await response.json()
+  return { url: data.secure_url as string, publicId: data.public_id as string }
+}
+
+// =========================================
+// COMPONENT
+// =========================================
+
+function MomentoView() {
+  const [momentos, setMomentos] = useState<MomentoDoc[]>([])
+  const [prices, setPrices] = useState<Map<string, PriceInfo>>(new Map())
+  const [kalpetta, setKalpetta] = useState<Map<string, { stock: number; barcode: string }>>(new Map())
+  const [bathery, setBathery] = useState<Map<string, { stock: number; barcode: string }>>(new Map())
+
+  const [search, setSearch] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [message, setMessage] = useState('')
+  const [messageType, setMessageType] = useState<'success' | 'error'>('success')
+
+  // form state
+  const [showForm, setShowForm] = useState(false)
+  const [editingItem, setEditingItem] = useState<MomentoDoc | null>(null)
+  const [saving, setSaving] = useState(false)
+  const [deletingItemCode, setDeletingItemCode] = useState('')
+  const [formItemCode, setFormItemCode] = useState('')
+  const [formBarcode, setFormBarcode] = useState('')
+  const [formPrice, setFormPrice] = useState('')
+  const [formFile, setFormFile] = useState<File | null>(null)
+  const [preview, setPreview] = useState('')
+  const [formError, setFormError] = useState('')
+  const [showSuggestions, setShowSuggestions] = useState(false)
+  const [barcodeAuto, setBarcodeAuto] = useState(false)
+  const cameraInputRef = useRef<HTMLInputElement>(null)
+  const galleryInputRef = useRef<HTMLInputElement>(null)
+  const [showCamera, setShowCamera] = useState(false)
+  const [cameraError, setCameraError] = useState('')
+  const videoRef = useRef<HTMLVideoElement>(null)
+
+  // =========================================
+  // LOAD DATA
+  // =========================================
+
+  const loadAll = useCallback(async () => {
+    setLoading(true)
+    try {
+      const [momentoSnap, priceSnap, kalpettaSnap, batherySnap] = await Promise.all([
+        getDocs(collection(db, 'momentos')),
+        getDocs(collection(db, 'priceList')),
+        getDocs(collection(db, 'stockKalpetta')),
+        getDocs(collection(db, 'stockBathery')),
+      ])
+
+      setMomentos(
+        momentoSnap.docs.map(d => {
+          const data = d.data()
+          return {
+            itemCode: String(data.itemCode ?? ''),
+            barcode: String(data.barcode ?? ''),
+            imageUrl: String(data.imageUrl ?? ''),
+            imagePublicId: String(data.imagePublicId ?? ''),
+            price: String(data.price ?? ''),
+          }
+        }),
+      )
+
+      // Price list: first row found for an item code is used.
+      const priceMap = new Map<string, PriceInfo>()
+      priceSnap.docs.forEach(d => {
+        const data = d.data()
+        const key = normalizeCode(String(data.itemcode ?? ''))
+        if (key && !priceMap.has(key)) {
+          priceMap.set(key, {
+            code: String(data.itemcode ?? '').trim(),
+            name: String(data.itemname ?? ''),
+            price: String(data.retailRate ?? ''),
+          })
+        }
+      })
+      setPrices(priceMap)
+
+      const toStockMap = (docs: typeof kalpettaSnap.docs) => {
+        const map = new Map<string, { stock: number; barcode: string }>()
+        docs.forEach(d => {
+          const data = d.data()
+          const key = normalizeCode(String(data.itemCode ?? d.id))
+          if (key) {
+            map.set(key, {
+              stock: Number(data.stock ?? 0),
+              barcode: String(data.barcode ?? ''),
+            })
+          }
+        })
+        return map
+      }
+      setKalpetta(toStockMap(kalpettaSnap.docs))
+      setBathery(toStockMap(batherySnap.docs))
+    } catch (error) {
+      console.error('Error loading momento data:', error)
+      setMessage('Failed to load data from Firestore.')
+      setMessageType('error')
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    void loadAll()
+  }, [loadAll])
+
+  // Local preview of the selected photo
+  useEffect(() => {
+    if (!formFile) {
+      setPreview('')
+      return
+    }
+    const objectUrl = URL.createObjectURL(formFile)
+    setPreview(objectUrl)
+    return () => URL.revokeObjectURL(objectUrl)
+  }, [formFile])
+
+  // =========================================
+  // JOIN MOMENTOS + PRICE + STOCK
+  // =========================================
+
+  const cards: MomentoCard[] = useMemo(() => {
+    return momentos
+      .map(item => {
+        const key = normalizeCode(item.itemCode)
+        const priceInfo = prices.get(key)
+        const kal = kalpetta.get(key)
+        const bat = bathery.get(key)
+        const kalpettaStock = kal?.stock ?? 0
+        const batheryStock = bat?.stock ?? 0
+
+        return {
+          ...item,
+          // If no barcode was typed, fall back to the barcode in the stock CSV.
+          barcode: item.barcode || kal?.barcode || bat?.barcode || '',
+          name: priceInfo?.name ?? '',
+          price: item.price || priceInfo?.price || '',
+          kalpettaStock,
+          batheryStock,
+          totalStock: kalpettaStock + batheryStock,
+        }
+      })
+      .sort((a, b) =>
+        a.itemCode.localeCompare(b.itemCode, undefined, { numeric: true, sensitivity: 'base' }),
+      )
+  }, [momentos, prices, kalpetta, bathery])
+
+  const filteredCards = useMemo(() => {
+    const query = search.trim().toLowerCase()
+    if (!query) return cards
+    return cards.filter(item =>
+      [item.name, item.price, item.barcode, item.itemCode].some(value =>
+        value.toLowerCase().includes(query),
+      ),
+    )
+  }, [cards, search])
+
+  // Live hint inside the form: shows what was found for the typed item code
+  const formMatch = useMemo(() => {
+    const key = normalizeCode(formItemCode)
+    if (!key) return null
+    return {
+      price: prices.get(key),
+      inStock: kalpetta.has(key) || bathery.has(key),
+    }
+  }, [formItemCode, prices, kalpetta, bathery])
+
+  // =========================================
+  // FORM ACTIONS
+  // =========================================
+
+  const openForm = () => {
+    setEditingItem(null)
+    setFormItemCode('')
+    setFormBarcode('')
+    setFormPrice('')
+    setFormFile(null)
+    setFormError('')
+    setShowSuggestions(false)
+    setBarcodeAuto(false)
+    setShowForm(true)
+  }
+
+  const openEditForm = (item: MomentoDoc) => {
+    setEditingItem(item)
+    setFormItemCode(item.itemCode)
+    setFormBarcode(item.barcode)
+    setFormPrice(item.price || prices.get(normalizeCode(item.itemCode))?.price || '')
+    setFormFile(null)
+    setFormError('')
+    setShowSuggestions(false)
+    setBarcodeAuto(false)
+    setShowForm(true)
+  }
+
+  const handleDelete = async (item: MomentoDoc) => {
+    const confirmed = window.confirm(
+      `Are you sure you want to delete Momento "${item.itemCode}"? This cannot be undone.`,
+    )
+    if (!confirmed) return
+
+    try {
+      setDeletingItemCode(item.itemCode)
+      await deleteDoc(doc(db, 'momentos', encodeURIComponent(item.itemCode)))
+      await loadAll()
+      setMessage(`Momento "${item.itemCode}" deleted.`)
+      setMessageType('success')
+    } catch (error) {
+      console.error('Momento delete failed:', error)
+      setMessage(error instanceof Error ? error.message : 'Failed to delete momento.')
+      setMessageType('error')
+    } finally {
+      setDeletingItemCode('')
+    }
+  }
+
+  const closeForm = () => {
+    if (saving) return
+    setShowForm(false)
+  }
+
+  // Laptop/desktop webcam: start the stream while the camera window is open
+  useEffect(() => {
+    if (!showCamera) return
+    let cancelled = false
+    let stream: MediaStream | null = null
+
+    navigator.mediaDevices
+      .getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false })
+      .then(mediaStream => {
+        if (cancelled) {
+          mediaStream.getTracks().forEach(track => track.stop())
+          return
+        }
+        stream = mediaStream
+        if (videoRef.current) {
+          videoRef.current.srcObject = mediaStream
+          void videoRef.current.play()
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setCameraError('Could not open the camera. Allow camera access in the browser, or use "Choose from gallery".')
+        }
+      })
+
+    return () => {
+      cancelled = true
+      stream?.getTracks().forEach(track => track.stop())
+    }
+  }, [showCamera])
+
+  const openCamera = () => {
+    setFormError('')
+    setCameraError('')
+    // Phones/tablets: the native camera app opens directly.
+    if (window.matchMedia('(pointer: coarse)').matches) {
+      cameraInputRef.current?.click()
+      return
+    }
+    // Laptops/desktops: browsers ignore "capture", so use the webcam.
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setFormError('This browser cannot open the camera. Use "Choose from gallery".')
+      return
+    }
+    setShowCamera(true)
+  }
+
+  const capturePhoto = async () => {
+    const video = videoRef.current
+    if (!video || !video.videoWidth) return
+
+    const canvas = document.createElement('canvas')
+    canvas.width = video.videoWidth
+    canvas.height = video.videoHeight
+    canvas.getContext('2d')?.drawImage(video, 0, 0, canvas.width, canvas.height)
+
+    const blob = await new Promise<Blob | null>(resolve =>
+      canvas.toBlob(resolve, 'image/jpeg', 0.9),
+    )
+    if (!blob) {
+      setCameraError('Could not capture the photo. Try again.')
+      return
+    }
+
+    const captured = new File([blob], `momento-${Date.now()}.jpg`, { type: 'image/jpeg' })
+    setFormFile(await shrinkImage(captured))
+    setShowCamera(false)
+  }
+
+  // Item suggestions from the price list while typing the item code
+  const suggestions = useMemo(() => {
+    const query = formItemCode.trim().toLowerCase()
+    if (!query) return []
+    const matches: PriceInfo[] = []
+    for (const info of prices.values()) {
+      const code = info.code.toLowerCase()
+      if (code.includes(query) || info.name.toLowerCase().includes(query)) {
+        matches.push(info)
+      }
+    }
+    return matches
+      .sort((a, b) => {
+        const aStarts = a.code.toLowerCase().startsWith(query) ? 0 : 1
+        const bStarts = b.code.toLowerCase().startsWith(query) ? 0 : 1
+        return aStarts - bStarts || a.code.localeCompare(b.code, undefined, { numeric: true })
+      })
+      .slice(0, 8)
+  }, [formItemCode, prices])
+
+  const selectSuggestion = (info: PriceInfo) => {
+    setFormItemCode(info.code)
+    setFormPrice(info.price)
+    setShowSuggestions(false)
+
+    // Barcode comes from the stock data (the price list has none).
+    const key = normalizeCode(info.code)
+    const foundBarcode = kalpetta.get(key)?.barcode || bathery.get(key)?.barcode || ''
+    if (foundBarcode) {
+      setFormBarcode(foundBarcode.replace(/\D/g, ''))
+      setBarcodeAuto(true)
+    } else if (barcodeAuto) {
+      // clear a barcode that was auto-filled for the previous suggestion
+      setFormBarcode('')
+      setBarcodeAuto(false)
+    }
+  }
+
+  const handleFileSelect = async (event: ChangeEvent<HTMLInputElement>) => {
+    const input = event.target
+    const picked = input.files?.[0] ?? null
+    input.value = '' // lets the same camera/gallery input be used again
+    setFormError('')
+    if (!picked) return
+
+    if (!picked.type.startsWith('image/')) {
+      return setFormError('Please choose an image file.')
+    }
+
+    const file = await shrinkImage(picked)
+    if (file.size > MAX_IMAGE_MB * 1024 * 1024) {
+      return setFormError(`Image must be smaller than ${MAX_IMAGE_MB} MB.`)
+    }
+    setFormFile(file)
+  }
+
+  const handleSave = async (event: FormEvent) => {
+    event.preventDefault()
+    setFormError('')
+
+    const itemCode = formItemCode.trim()
+    if (!itemCode) return setFormError('Item code is required.')
+    if (!formFile && !editingItem?.imageUrl) {
+      return setFormError('Please choose an image.')
+    }
+
+    try {
+      setSaving(true)
+
+      // Keep the existing image during edits unless a replacement is selected.
+      const uploadedImage = formFile
+        ? await uploadToCloudinary(formFile, itemCode)
+        : null
+
+      // The document ID is based on the item code.
+      await setDoc(doc(db, 'momentos', encodeURIComponent(itemCode)), {
+        itemCode,
+        barcode: formBarcode.trim(),
+        price: formPrice.trim(),
+        imageUrl: uploadedImage?.url ?? editingItem?.imageUrl ?? '',
+        imagePublicId: uploadedImage?.publicId ?? editingItem?.imagePublicId ?? '',
+        updatedAt: serverTimestamp(),
+      })
+
+      await loadAll()
+      setShowForm(false)
+      setEditingItem(null)
+      setMessage(`Momento "${itemCode}" ${editingItem ? 'updated' : 'saved'}.`)
+      setMessageType('success')
+    } catch (error) {
+      console.error('Momento save failed:', error)
+      setFormError(error instanceof Error ? error.message : 'Failed to save momento.')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  // =========================================
+  // RENDER
+  // =========================================
+
+  return (
+    <div className="price-page">
+      <div className="price-container">
+        {/* HEADER */}
+        <div className="price-header">
+          <div>
+            <h1>Momento</h1>
+            <p>Momento items with live price and stock.</p>
+          </div>
+          <div className="price-upload-area">
+            <button type="button" className="price-upload-button" onClick={openForm}>
+              Add Momento
+            </button>
+          </div>
+        </div>
+
+        {/* MESSAGE */}
+        {message && (
+          <div className={messageType === 'success' ? 'price-success-message' : 'price-error-message'}>
+            {message}
+          </div>
+        )}
+
+        {/* SEARCH */}
+        <div className="price-toolbar">
+          <div className="price-search">
+            <input
+              type="text"
+              placeholder="Search name, price, barcode or item code..."
+              value={search}
+              onChange={event => setSearch(event.target.value)}
+            />
+          </div>
+          <div className="price-count">
+            {filteredCards.length} / {cards.length} Items
+          </div>
+        </div>
+
+        {/* ITEM BOXES */}
+        {loading ? (
+          <div className="price-empty">Loading momentos...</div>
+        ) : filteredCards.length === 0 ? (
+          <div className="price-empty">
+            {search ? 'No matching items found.' : 'No momentos yet. Click "Add Momento" to add one.'}
+          </div>
+        ) : (
+          <div className="momento-grid">
+            {filteredCards.map(item => (
+              <article className="momento-card" key={item.itemCode}>
+                <div className="momento-photo">
+                  {item.imageUrl ? (
+                    <img src={optimizedUrl(item.imageUrl)} alt={item.name || item.itemCode} loading="lazy" />
+                  ) : (
+                    <span>No photo</span>
+                  )}
+                </div>
+                <div className="momento-body">
+                  {item.name && <p className="momento-name">{item.name}</p>}
+                  <dl className="momento-details">
+                    <div>
+                      <dt>Item code</dt>
+                      <dd>{item.itemCode}</dd>
+                    </div>
+                    <div>
+                      <dt>Barcode</dt>
+                      <dd>{item.barcode || '—'}</dd>
+                    </div>
+                    <div>
+                      <dt>Price</dt>
+                      <dd className="momento-price">{formatPrice(item.price)}</dd>
+                    </div>
+                    <div>
+                      <dt>Stock</dt>
+                      <dd className={item.totalStock > 0 ? 'momento-stock' : 'momento-stock momento-stock-out'}>
+                        {formatNumber(item.totalStock)}
+                      </dd>
+                    </div>
+                  </dl>
+                  <p className="momento-branches">
+                    Kalpetta {formatNumber(item.kalpettaStock)} · Bathery {formatNumber(item.batheryStock)}
+                  </p>
+                  <div className="momento-card-actions">
+                    <button
+                      type="button"
+                      className="momento-edit-button"
+                      onClick={() => openEditForm(item)}
+                      disabled={saving || deletingItemCode === item.itemCode}
+                    >
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      className="momento-delete-button"
+                      onClick={() => void handleDelete(item)}
+                      disabled={deletingItemCode === item.itemCode || saving}
+                    >
+                      {deletingItemCode === item.itemCode ? 'Deleting...' : 'Delete'}
+                    </button>
+                  </div>
+                </div>
+              </article>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* ADD MOMENTO FORM */}
+      {showForm && (
+        <div className="momento-overlay" onClick={closeForm}>
+          <form
+            className="momento-form"
+            onClick={event => event.stopPropagation()}
+            onSubmit={event => void handleSave(event)}
+          >
+            <h2>{editingItem ? 'Edit Momento' : 'Add Momento'}</h2>
+
+            <div className="momento-field">
+              <label htmlFor="momento-item-code">Item code *</label>
+              <input
+                id="momento-item-code"
+                type="text"
+                value={formItemCode}
+                onChange={event => {
+                  const value = event.target.value
+                  setFormItemCode(value)
+                  const matchedPrice = prices.get(normalizeCode(value))
+                  if (matchedPrice) setFormPrice(matchedPrice.price)
+                  setShowSuggestions(true)
+                }}
+                onFocus={() => !editingItem && setShowSuggestions(true)}
+                onBlur={() => window.setTimeout(() => setShowSuggestions(false), 150)}
+                placeholder="Type item code or name"
+                autoComplete="off"
+                autoFocus
+                readOnly={!!editingItem}
+                required
+              />
+              {!editingItem && showSuggestions && suggestions.length > 0 && (
+                <ul className="momento-suggestions">
+                  {suggestions.map(info => (
+                    <li key={info.code}>
+                      <button
+                        type="button"
+                        onMouseDown={event => event.preventDefault()}
+                        onClick={() => selectSuggestion(info)}
+                      >
+                        <strong>{info.code}</strong>
+                        <span>{info.name}</span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            {formMatch && (
+              <p className={formMatch.price || formMatch.inStock ? 'momento-hint' : 'momento-hint momento-hint-warn'}>
+                {formMatch.price
+                  ? `Found in price list: ${formMatch.price.name} (${formatPrice(formMatch.price.price)})`
+                  : 'Not found in the price list yet. Price will show as "—".'}
+                {formMatch.inStock ? ' Stock data found.' : ' No stock data found.'}
+              </p>
+            )}
+
+            <label>
+              Price (₹)
+              <input
+                type="text"
+                inputMode="decimal"
+                value={formPrice}
+                onChange={event => setFormPrice(event.target.value.replace(/[^0-9.]/g, ''))}
+                placeholder="Enter price"
+              />
+            </label>
+
+            <label>
+              Barcode (number)
+              <input
+                type="text"
+                inputMode="numeric"
+                value={formBarcode}
+                onChange={event => {
+                  setFormBarcode(event.target.value.replace(/\D/g, ''))
+                  setBarcodeAuto(false)
+                }}
+                placeholder="Digits only (optional)"
+              />
+            </label>
+
+            <div className="momento-field">
+              <label>{editingItem ? 'Image (optional - choose a replacement)' : 'Image *'}</label>
+              <input
+                ref={cameraInputRef}
+                type="file"
+                accept="image/*"
+                capture="environment"
+                hidden
+                onChange={event => void handleFileSelect(event)}
+              />
+              <input
+                ref={galleryInputRef}
+                type="file"
+                accept="image/*"
+                hidden
+                onChange={event => void handleFileSelect(event)}
+              />
+              <div className="momento-image-buttons">
+                <button type="button" className="momento-cancel" onClick={openCamera}>
+                  Take photo
+                </button>
+                <button type="button" className="momento-cancel" onClick={() => galleryInputRef.current?.click()}>
+                  Choose from gallery
+                </button>
+              </div>
+            </div>
+
+            {(preview || (!formFile && editingItem?.imageUrl)) && (
+              <img
+                className="momento-preview"
+                src={preview || optimizedUrl(editingItem?.imageUrl ?? '')}
+                alt={formFile ? 'Selected preview' : 'Current momento'}
+              />
+            )}
+
+            {formError && <div className="price-error-message">{formError}</div>}
+
+            <div className="momento-form-actions">
+              <button type="button" className="momento-cancel" onClick={closeForm} disabled={saving}>
+                Cancel
+              </button>
+              <button type="submit" className="price-upload-button" disabled={saving}>
+                {saving ? 'Saving...' : editingItem ? 'Update Momento' : 'Save Momento'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* WEBCAM WINDOW (laptop / desktop) */}
+      {showCamera && (
+        <div className="momento-overlay momento-camera-overlay">
+          <div className="momento-form momento-camera">
+            <h2>Take photo</h2>
+            {cameraError ? (
+              <div className="price-error-message">{cameraError}</div>
+            ) : (
+              <video ref={videoRef} className="momento-video" playsInline muted />
+            )}
+            <div className="momento-form-actions">
+              <button type="button" className="momento-cancel" onClick={() => setShowCamera(false)}>
+                Cancel
+              </button>
+              {!cameraError && (
+                <button type="button" className="price-upload-button" onClick={() => void capturePhoto()}>
+                  Capture
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      <style>{`
+        .momento-grid {
+          display: grid;
+          grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+          gap: 16px;
+        }
+        .momento-card {
+          background: #fff;
+          border: 1px solid #e2e8f0;
+          border-radius: 10px;
+          overflow: hidden;
+          display: flex;
+          flex-direction: column;
+          min-width: 0;
+        }
+        .momento-photo {
+          aspect-ratio: 1 / 1;
+          background: #f1f5f9;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          color: #94a3b8;
+          font-size: 13px;
+        }
+        .momento-photo img {
+          width: 100%;
+          height: 100%;
+          object-fit: cover;
+          display: block;
+        }
+        .momento-body { padding: 12px 14px 14px; }
+        .momento-name {
+          margin: 0 0 8px;
+          font-weight: 600;
+          color: #1e293b;
+          font-size: 14px;
+          overflow-wrap: anywhere;
+        }
+        .momento-details { margin: 0; display: grid; gap: 4px; }
+        .momento-details > div {
+          display: flex;
+          justify-content: space-between;
+          gap: 8px;
+          font-size: 13px;
+        }
+        .momento-details dt { color: #64748b; }
+        .momento-details dd { margin: 0; color: #1e293b; font-weight: 600; text-align: right; overflow-wrap: anywhere; }
+        .momento-price { color: #047857 !important; }
+        .momento-stock { color: #1d4ed8 !important; }
+        .momento-stock-out { color: #b91c1c !important; }
+        .momento-branches { margin: 8px 0 0; font-size: 12px; color: #94a3b8; }
+
+        .momento-overlay {
+          position: fixed;
+          inset: 0;
+          background: rgba(15, 23, 42, 0.5);
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          padding: 16px;
+          z-index: 1000;
+        }
+        .momento-form {
+          background: #fff;
+          border-radius: 12px;
+          padding: 22px;
+          width: 100%;
+          max-width: 420px;
+          max-height: 90vh;
+          overflow-y: auto;
+          display: grid;
+          gap: 14px;
+        }
+        .momento-form h2 { margin: 0; color: #1e293b; font-size: 20px; }
+        .momento-form label {
+          display: grid;
+          gap: 6px;
+          font-size: 13px;
+          font-weight: 600;
+          color: #334155;
+        }
+        .momento-form input[type='text'] {
+          padding: 10px 12px;
+          border: 1px solid #cbd5e1;
+          border-radius: 8px;
+          font-size: 14px;
+        }
+        .momento-preview {
+          width: 100%;
+          max-height: 220px;
+          object-fit: contain;
+          border-radius: 8px;
+          background: #f1f5f9;
+        }
+        .momento-field { display: grid; gap: 6px; position: relative; }
+        .momento-field > label { font-size: 13px; font-weight: 600; color: #334155; }
+        .momento-suggestions {
+          position: absolute;
+          top: 100%;
+          left: 0;
+          right: 0;
+          margin: 4px 0 0;
+          padding: 4px;
+          list-style: none;
+          background: #fff;
+          border: 1px solid #cbd5e1;
+          border-radius: 8px;
+          box-shadow: 0 8px 20px rgba(15, 23, 42, 0.12);
+          max-height: 240px;
+          overflow-y: auto;
+          z-index: 10;
+        }
+        .momento-suggestions button {
+          width: 100%;
+          display: grid;
+          gap: 2px;
+          text-align: left;
+          padding: 8px 10px;
+          border: 0;
+          background: transparent;
+          border-radius: 6px;
+          cursor: pointer;
+          font-size: 13px;
+        }
+        .momento-suggestions button:hover,
+        .momento-suggestions button:focus-visible { background: #f1f5f9; }
+        .momento-suggestions strong { color: #1e293b; }
+        .momento-suggestions span { color: #64748b; overflow-wrap: anywhere; }
+        .momento-camera-overlay { z-index: 1100; }
+        .momento-camera { max-width: 560px; }
+        .momento-video {
+          width: 100%;
+          max-height: 60vh;
+          background: #0f172a;
+          border-radius: 8px;
+          object-fit: contain;
+        }
+        .momento-image-buttons { display: flex; gap: 8px; flex-wrap: wrap; }
+        .momento-hint { margin: -6px 0 0; font-size: 12px; color: #047857; }
+        .momento-hint-warn { color: #b45309; }
+        .momento-form-actions { display: flex; justify-content: flex-end; gap: 10px; }
+        .momento-card-actions {
+          display: flex;
+          gap: 8px;
+          margin-top: 14px;
+        }
+        .momento-card-actions button {
+          flex: 1;
+          padding: 8px 12px;
+          border-radius: 7px;
+          font-size: 13px;
+          font-weight: 600;
+          cursor: pointer;
+        }
+        .momento-edit-button {
+          border: 1px solid #2563eb;
+          background: #eff6ff;
+          color: #1d4ed8;
+        }
+        .momento-delete-button {
+          border: 1px solid #dc2626;
+          background: #fef2f2;
+          color: #b91c1c;
+        }
+        .momento-card-actions button:disabled {
+          opacity: 0.55;
+          cursor: not-allowed;
+        }
+        .momento-cancel {
+          padding: 10px 16px;
+          border: 1px solid #cbd5e1;
+          background: #fff;
+          border-radius: 8px;
+          cursor: pointer;
+          color: #334155;
+        }
+      `}</style>
+    </div>
+  )
+}
+
+export default MomentoView  

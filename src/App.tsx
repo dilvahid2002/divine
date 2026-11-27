@@ -37,6 +37,7 @@ import MeasurementSchedule from './pages/departments/MeasurementSchedule'
 // PRICE VIEW
 import PriceView from './pages/departments/priceView'
 import StockView from './pages/departments/StockView'
+import MomentoView from './pages/departments/MomentoView'
 import Todo from './pages/departments/todo'
 import './App.css'
 
@@ -183,6 +184,7 @@ function App() {
 
           <Route path="/departments/priceView" element={<PriceView />} />
           <Route path="/departments/StockView" element={<StockView />} />
+          <Route path="/departments/MomentoView" element={<MomentoView />} />
 
           <Route path="/departments/cutting" element={<Cutting user={currentUser} />} />
           <Route path="/departments/measurement" element={<Measurement user={currentUser} />} />
