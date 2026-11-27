@@ -1,11 +1,12 @@
-
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
   collection,
   deleteDoc,
   deleteField,
   doc,
+  getDoc,
+  getDocs,
   onSnapshot,
   orderBy,
   query,
@@ -41,6 +42,8 @@ interface JobItem {
   qty: string
   price: string
   remarks: string
+  /* Set only when the item was picked from the price list */
+  itemCode?: string
   [key: string]: unknown
 }
 
@@ -48,6 +51,79 @@ interface AcceptingOrder {
   name?: string
   username?: string
 }
+
+// =====================================================
+// PRICE LIST + STOCK CHECK (same settings as Job Order)
+//
+// PRICE_LIST_RATE_FIELD decides which column of the
+// "priceList" collection fills the Price field.
+// Stock is read from the collections written by the
+// Stock Report page. Branches missing here (Kondotty)
+// have no stock data, so no stock check is done.
+// =====================================================
+
+const PRICE_LIST_RATE_FIELD:
+  | 'retailRate'
+  | 'mrp'
+  | 'silverAgency'
+  | 'goldenAgency'
+  | 'platinumAgency' = 'retailRate'
+
+const STOCK_COLLECTION_BY_BRANCH: Partial<
+  Record<Branch, string>
+> = {
+  Kalpetta: 'stockKalpetta',
+  'Sulthan Bathery': 'stockBathery',
+}
+
+const STOCK_META_ID_BY_BRANCH: Partial<
+  Record<Branch, string>
+> = {
+  Kalpetta: 'kalpetta',
+  'Sulthan Bathery': 'bathery',
+}
+
+const STOCK_BRANCHES = Object.keys(
+  STOCK_COLLECTION_BY_BRANCH,
+) as Branch[]
+
+const MAX_SUGGESTIONS = 8
+
+interface PriceEntry {
+  itemCode: string
+  name: string
+  batchCode: string
+  price: string
+  searchText: string
+}
+
+type StockInfo =
+  | { status: 'loading' }
+  | { status: 'found'; stock: number }
+  | { status: 'missing' }
+  | { status: 'error' }
+
+const parsePrice = (value: unknown): string => {
+  const parsed = Number(
+    String(value ?? '')
+      .replace(/,/g, '')
+      .trim(),
+  )
+
+  return Number.isFinite(parsed) && parsed > 0
+    ? String(parsed)
+    : ''
+}
+
+const stockKey = (
+  branchName: string,
+  itemCode: string,
+) => `${branchName}|${itemCode}`
+
+const formatStockNumber = (value: number) =>
+  new Intl.NumberFormat('en-IN', {
+    maximumFractionDigits: 2,
+  }).format(value)
 
 // =====================================================
 // PRINT HELPERS
@@ -590,6 +666,250 @@ function Sales({ user }: SalesProps) {
 
   const [editingOrder, setEditingOrder] =
     useState<JobOrder | null>(null)
+
+  // =========================================
+  // PRICE LIST (for item search + auto price)
+  // =========================================
+
+  const [priceList, setPriceList] =
+    useState<PriceEntry[]>([])
+
+  const [activeSuggestRow, setActiveSuggestRow] =
+    useState<number | null>(null)
+
+  useEffect(() => {
+    let cancelled = false
+
+    const loadPriceList = async () => {
+      try {
+        const snapshot = await getDocs(
+          collection(db, 'priceList'),
+        )
+
+        if (cancelled) {
+          return
+        }
+
+        const seen = new Set<string>()
+        const entries: PriceEntry[] = []
+
+        snapshot.docs.forEach((document) => {
+          const data = document.data()
+
+          const name = String(
+            data.itemname ?? '',
+          ).trim()
+
+          if (!name) {
+            return
+          }
+
+          const itemCode = String(
+            data.itemcode ?? '',
+          ).trim()
+
+          // The same item can appear once per batch;
+          // keep a single entry per item.
+          const dedupeKey =
+            itemCode || name.toLowerCase()
+
+          if (seen.has(dedupeKey)) {
+            return
+          }
+
+          seen.add(dedupeKey)
+
+          const batchCode = String(
+            data.batchCode ?? '',
+          ).trim()
+
+          entries.push({
+            itemCode,
+            name,
+            batchCode,
+            price: parsePrice(
+              data[PRICE_LIST_RATE_FIELD],
+            ),
+            searchText:
+              `${name} ${itemCode} ${batchCode}`.toLowerCase(),
+          })
+        })
+
+        entries.sort((a, b) =>
+          a.name.localeCompare(b.name),
+        )
+
+        setPriceList(entries)
+      } catch (priceError) {
+        // Not fatal: items can still be typed manually.
+        console.error(
+          'Error loading price list:',
+          priceError,
+        )
+      }
+    }
+
+    loadPriceList()
+
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  // =========================================
+  // STOCK CHECK (read only)
+  // =========================================
+
+  const [stockInfo, setStockInfo] =
+    useState<Record<string, StockInfo>>({})
+
+  const [stockUpdated, setStockUpdated] =
+    useState<Record<string, string>>({})
+
+  const requestedStock =
+    useRef<Set<string>>(new Set())
+
+  const requestedStockMeta =
+    useRef<Set<string>>(new Set())
+
+  // Stock of every item picked from the price list is read
+  // for EVERY branch that has stock data.
+  useEffect(() => {
+    const codes = Array.from(
+      new Set(
+        (editingOrder?.items ?? [])
+          .map((item) => item.itemCode)
+          .filter((code): code is string =>
+            Boolean(code),
+          ),
+      ),
+    )
+
+    if (codes.length === 0) {
+      return
+    }
+
+    STOCK_BRANCHES.forEach((stockBranch) => {
+      const collectionName =
+        STOCK_COLLECTION_BY_BRANCH[stockBranch]
+
+      if (!collectionName) {
+        return
+      }
+
+      if (
+        !requestedStockMeta.current.has(stockBranch)
+      ) {
+        requestedStockMeta.current.add(stockBranch)
+
+        const metaId =
+          STOCK_META_ID_BY_BRANCH[stockBranch]
+
+        if (metaId) {
+          getDoc(doc(db, 'stockUploadMeta', metaId))
+            .then((metaSnapshot) => {
+              const updated = metaSnapshot.exists()
+                ? metaSnapshot
+                    .data()
+                    .lastUpdated?.toDate?.()
+                : null
+
+              if (updated instanceof Date) {
+                setStockUpdated((previous) => ({
+                  ...previous,
+                  [stockBranch]:
+                    updated.toLocaleString('en-IN', {
+                      day: '2-digit',
+                      month: 'short',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    }),
+                }))
+              }
+            })
+            .catch((metaError) => {
+              console.error(
+                'Error loading stock update time:',
+                metaError,
+              )
+            })
+        }
+      }
+
+      codes.forEach((code) => {
+        const key = stockKey(stockBranch, code)
+
+        if (requestedStock.current.has(key)) {
+          return
+        }
+
+        requestedStock.current.add(key)
+
+        setStockInfo((previous) => ({
+          ...previous,
+          [key]: { status: 'loading' },
+        }))
+
+        getDoc(
+          doc(
+            db,
+            collectionName,
+            encodeURIComponent(code),
+          ),
+        )
+          .then((stockSnapshot) => {
+            const next: StockInfo =
+              stockSnapshot.exists()
+                ? {
+                    status: 'found',
+                    stock:
+                      Number(
+                        stockSnapshot.data().stock,
+                      ) || 0,
+                  }
+                : { status: 'missing' }
+
+            setStockInfo((previous) => ({
+              ...previous,
+              [key]: next,
+            }))
+          })
+          .catch((stockError) => {
+            console.error(
+              'Error checking stock:',
+              stockError,
+            )
+
+            requestedStock.current.delete(key)
+
+            setStockInfo((previous) => ({
+              ...previous,
+              [key]: { status: 'error' },
+            }))
+          })
+      })
+    })
+  }, [editingOrder?.items])
+
+  // Total quantity required per item (all rows combined)
+  const requiredByCode = useMemo(() => {
+    const totals = new Map<string, number>()
+
+    ;(editingOrder?.items ?? []).forEach((item) => {
+      if (!item.itemCode) {
+        return
+      }
+
+      const qty = Number(item.qty) || 0
+
+      totals.set(
+        item.itemCode,
+        (totals.get(item.itemCode) ?? 0) + qty,
+      )
+    })
+
+    return totals
+  }, [editingOrder?.items])
 
   // =========================================
   // FILTERS
@@ -1226,6 +1546,222 @@ function Sales({ user }: SalesProps) {
       ...editingOrder,
       items: updatedItems,
     })
+  }
+
+  // Typing a different name unlinks the item from the
+  // price list, so stale stock info is never shown.
+  const handleNameChange = (
+    index: number,
+    value: string,
+  ) => {
+    if (!editingOrder) {
+      return
+    }
+
+    const updatedItems = [...editingOrder.items]
+
+    const { itemCode: _unlinked, ...rest } =
+      updatedItems[index]
+
+    updatedItems[index] = { ...rest, name: value }
+
+    setEditingOrder({
+      ...editingOrder,
+      items: updatedItems,
+    })
+  }
+
+  const handlePickPriceItem = (
+    index: number,
+    entry: PriceEntry,
+  ) => {
+    if (!editingOrder) {
+      return
+    }
+
+    const updatedItems = [...editingOrder.items]
+    const current = updatedItems[index]
+
+    const { itemCode: _unlinked, ...rest } = current
+
+    updatedItems[index] = {
+      ...rest,
+      name: entry.name,
+      price: entry.price || current.price,
+      ...(entry.itemCode
+        ? { itemCode: entry.itemCode }
+        : {}),
+    }
+
+    setEditingOrder({
+      ...editingOrder,
+      items: updatedItems,
+    })
+
+    setActiveSuggestRow(null)
+  }
+
+  const getSuggestions = (
+    item: JobItem,
+  ): PriceEntry[] => {
+    const text = item.name.trim().toLowerCase()
+
+    if (!text || item.itemCode) {
+      return []
+    }
+
+    const tokens = text.split(/\s+/)
+    const matches: PriceEntry[] = []
+
+    for (const entry of priceList) {
+      if (
+        tokens.every((token) =>
+          entry.searchText.includes(token),
+        )
+      ) {
+        matches.push(entry)
+
+        if (matches.length >= MAX_SUGGESTIONS) {
+          break
+        }
+      }
+    }
+
+    return matches
+  }
+
+  const renderStockNote = (item: JobItem) => {
+    if (!item.itemCode || !editingOrder) {
+      return null
+    }
+
+    const code = item.itemCode
+    const orderBranch = editingOrder.branch
+
+    const noteStyle = {
+      marginTop: '4px',
+      fontSize: '12px',
+      color: '#667085',
+    }
+
+    const infos = STOCK_BRANCHES.map(
+      (stockBranch) => ({
+        branch: stockBranch,
+        info: stockInfo[stockKey(stockBranch, code)],
+      }),
+    )
+
+    if (
+      infos.some(
+        ({ info }) =>
+          !info || info.status === 'loading',
+      )
+    ) {
+      return (
+        <div style={noteStyle}>Checking stock...</div>
+      )
+    }
+
+    const required = requiredByCode.get(code) ?? 0
+
+    const selected = infos.find(
+      ({ branch: stockBranch }) =>
+        stockBranch === orderBranch,
+    )
+
+    const showWarning =
+      selected?.info?.status === 'found' &&
+      required > selected.info.stock
+
+    const otherBranchesWithEnough = infos.filter(
+      ({ branch: stockBranch, info }) =>
+        stockBranch !== orderBranch &&
+        info?.status === 'found' &&
+        info.stock >= required,
+    )
+
+    const rows = editingOrder.items.filter(
+      (other) => other.itemCode === code,
+    ).length
+
+    const updatedTitle = STOCK_BRANCHES.filter(
+      (stockBranch) => stockUpdated[stockBranch],
+    )
+      .map(
+        (stockBranch) =>
+          `${stockBranch} stock as of ${stockUpdated[stockBranch]}`,
+      )
+      .join(' | ')
+
+    return (
+      <>
+        {showWarning &&
+          selected?.info?.status === 'found' && (
+            <div
+              role="alert"
+              style={{
+                marginTop: '4px',
+                padding: '4px 8px',
+                borderRadius: '6px',
+                background: '#fef3f2',
+                color: '#b42318',
+                fontSize: '12px',
+                fontWeight: 600,
+              }}
+            >
+              ⚠ Not enough stock at {orderBranch}:{' '}
+              {formatStockNumber(required)} required
+              {rows > 1 ? ' (all rows)' : ''}, only{' '}
+              {formatStockNumber(selected.info.stock)}{' '}
+              available.
+              {otherBranchesWithEnough.length > 0 &&
+                ` Available at ${otherBranchesWithEnough
+                  .map(({ branch: other, info }) =>
+                    info?.status === 'found'
+                      ? `${other} (${formatStockNumber(info.stock)})`
+                      : other,
+                  )
+                  .join(', ')}.`}
+            </div>
+          )}
+
+        <div style={noteStyle} title={updatedTitle}>
+          Stock:{' '}
+          {infos.map(
+            ({ branch: stockBranch, info }, index) => {
+              const text =
+                info?.status === 'found'
+                  ? formatStockNumber(info.stock)
+                  : info?.status === 'missing'
+                    ? 'not listed'
+                    : 'unavailable'
+
+              return (
+                <span key={stockBranch}>
+                  {index > 0 ? ' · ' : ''}
+                  <span
+                    style={{
+                      fontWeight:
+                        stockBranch === orderBranch
+                          ? 700
+                          : 400,
+                    }}
+                  >
+                    {stockBranch}: {text}
+                  </span>
+                </span>
+              )
+            },
+          )}
+          {orderBranch && !selected && (
+            <span>
+              {' '}
+              · No stock data for {orderBranch}
+            </span>
+          )}
+        </div>
+      </>
+    )
   }
 
   const addItem = () => {
@@ -3322,21 +3858,127 @@ function Sales({ user }: SalesProps) {
 
                         <td>
                           <input
+                            type="text"
+                            placeholder="Item name"
+                            autoComplete="off"
                             value={
                               item.name
                             }
+                            onFocus={() =>
+                              setActiveSuggestRow(
+                                index,
+                              )
+                            }
+                            onBlur={() =>
+                              setActiveSuggestRow(
+                                (previous) =>
+                                  previous === index
+                                    ? null
+                                    : previous,
+                              )
+                            }
+                            onKeyDown={(
+                              event,
+                            ) => {
+                              if (
+                                event.key ===
+                                'Escape'
+                              ) {
+                                setActiveSuggestRow(
+                                  null,
+                                )
+                              }
+                            }}
                             onChange={(
                               event,
-                            ) =>
-                              updateItem(
+                            ) => {
+                              handleNameChange(
                                 index,
-                                'name',
                                 event
                                   .target
                                   .value,
                               )
-                            }
+
+                              setActiveSuggestRow(
+                                index,
+                              )
+                            }}
                           />
+
+                          {activeSuggestRow ===
+                            index &&
+                            getSuggestions(item)
+                              .length > 0 && (
+                              <div
+                                style={{
+                                  marginTop: '4px',
+                                  border:
+                                    '1px solid #d0d5dd',
+                                  borderRadius: '8px',
+                                  background: '#fff',
+                                  overflow: 'hidden',
+                                }}
+                              >
+                                {getSuggestions(
+                                  item,
+                                ).map((entry) => (
+                                  <button
+                                    type="button"
+                                    key={`${entry.itemCode}-${entry.name}`}
+                                    onMouseDown={(
+                                      event,
+                                    ) => {
+                                      // keep focus so the
+                                      // click is not lost
+                                      event.preventDefault()
+
+                                      handlePickPriceItem(
+                                        index,
+                                        entry,
+                                      )
+                                    }}
+                                    style={{
+                                      display: 'block',
+                                      width: '100%',
+                                      textAlign: 'left',
+                                      padding:
+                                        '6px 10px',
+                                      border: 0,
+                                      borderBottom:
+                                        '1px solid #f2f4f7',
+                                      background:
+                                        'transparent',
+                                      cursor: 'pointer',
+                                      fontSize: '13px',
+                                    }}
+                                  >
+                                    <strong>
+                                      {entry.name}
+                                    </strong>
+
+                                    <span
+                                      style={{
+                                        display: 'block',
+                                        fontSize: '11px',
+                                        color: '#667085',
+                                      }}
+                                    >
+                                      {[
+                                        entry.itemCode,
+                                        entry.batchCode,
+                                        entry.price
+                                          ? `₹${entry.price}`
+                                          : 'no price',
+                                      ]
+                                        .filter(Boolean)
+                                        .join(' · ')}
+                                    </span>
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+
+                          {renderStockNote(item)}
                         </td>
 
                         <td>
@@ -3607,4 +4249,3 @@ function Sales({ user }: SalesProps) {
 }
 
 export default Sales
-
