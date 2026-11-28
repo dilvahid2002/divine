@@ -5539,3 +5539,901 @@
     width: 100%;
   }
 }
+/* =========================================================
+   PHONE COMPACT MODE (all department views)
+   ---------------------------------------------------------
+   Paste this at the VERY BOTTOM of Department.css so it
+   overrides the earlier rules. PC and tablet are unchanged.
+   Input/select text stays at 14px on purpose: smaller text
+   makes iPhones zoom the page when a field is tapped.
+========================================================= */
+
+@media (max-width: 600px) {
+
+  /* ---------- PAGE SHELL ---------- */
+
+  .department-page {
+    padding: 10px;
+  }
+
+  .department-header {
+    padding: 14px;
+    margin-bottom: 12px;
+    gap: 10px;
+    border-radius: 12px;
+  }
+
+  .department-header h1 {
+    font-size: 20px;
+  }
+
+  .department-header p {
+    margin-top: 3px;
+    font-size: 13px;
+  }
+
+  .department-back-button {
+    padding: 8px 14px;
+    font-size: 13px;
+  }
+
+  .department-content,
+  .department-section {
+    padding: 14px;
+    margin-bottom: 12px;
+    border-radius: 12px;
+    min-height: 0;
+  }
+
+  .department-section h2,
+  .department-content h2 {
+    margin-bottom: 12px;
+    font-size: 17px;
+  }
+
+  .department-placeholder,
+  .empty-items {
+    padding: 20px 14px;
+  }
+
+  .section-heading-row {
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+
+  /* ---------- BUTTONS ---------- */
+
+  .add-item-button,
+  .add-item-button1 {
+    padding: 9px 14px;
+    border-radius: 8px;
+    font-size: 13px;
+  }
+
+  .submit-job-button,
+  .cancel-button {
+    padding: 10px 16px;
+    font-size: 13px;
+  }
+
+  .edit-button,
+  .delete-button,
+  .view-button,
+  .delivered-button,
+  .remove-item-button,
+  .select-image-button {
+    padding: 6px 10px;
+    min-height: 32px;
+    font-size: 12px;
+  }
+
+  /* ---------- FORMS ---------- */
+
+  .form-grid {
+    gap: 12px;
+  }
+
+  .input-group {
+    gap: 5px;
+  }
+
+  .input-group label,
+  .designer-selection label,
+  .customer-adviser label {
+    font-size: 13px;
+  }
+
+  .input-group input,
+  .designer-selection select,
+  .customer-adviser input {
+    padding: 9px 11px;
+    font-size: 14px;
+  }
+
+  .input-group select {
+    min-height: 38px;
+    padding: 8px 34px 8px 11px;
+    font-size: 14px;
+  }
+
+  #measurement-branch {
+    min-height: 38px;
+    padding: 7px 10px;
+  }
+
+  .job-options {
+    gap: 8px;
+    margin-bottom: 14px;
+  }
+
+  .checkbox-option {
+    padding: 9px 12px;
+    font-size: 13px;
+  }
+
+  .form-actions {
+    gap: 8px;
+    margin-top: 14px;
+  }
+
+  .form-message {
+    margin: 12px 0;
+    padding: 9px 12px;
+    font-size: 13px;
+  }
+
+  /* ---------- TABLES (scroll sideways, smaller cells) ---------- */
+
+  .items-table th {
+    height: 36px;
+    padding: 7px 8px;
+    font-size: 11px;
+  }
+
+  .items-table td {
+    padding: 6px 8px;
+    font-size: 12px;
+  }
+
+  .items-table input,
+  .items-table input[type="text"],
+  .items-table input[type="number"] {
+    height: 34px;
+    padding: 6px 8px;
+  }
+
+  /* ---------- MODAL ---------- */
+
+  .modal-overlay {
+    padding: 8px;
+  }
+
+  .edit-modal {
+    padding: 14px;
+    border-radius: 12px;
+  }
+
+  .edit-modal-header {
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+
+  .edit-modal-header h2 {
+    font-size: 18px;
+  }
+
+  .modal-close-button {
+    width: 32px;
+    height: 32px;
+    font-size: 20px;
+  }
+
+  /* ---------- SALES: JOB ORDER CARDS ---------- */
+
+  .job-orders-list {
+    gap: 12px;
+  }
+
+  .job-order-card {
+    padding: 14px;
+    border-radius: 12px;
+  }
+
+  .job-order-card-header {
+    gap: 10px;
+  }
+
+  .job-order-card-header h2 {
+    font-size: 17px;
+  }
+
+  .job-order-card-header p {
+    margin: 3px 0;
+    font-size: 13px;
+  }
+
+  .job-order-card-header span {
+    margin-top: 4px;
+    font-size: 12px;
+  }
+
+  .job-order-id,
+  .branch-badge,
+  .delivered-label {
+    padding: 3px 8px;
+    font-size: 11px;
+  }
+
+  .job-order-actions {
+    gap: 6px;
+  }
+
+  .job-status-section {
+    gap: 8px;
+    margin-top: 12px;
+  }
+
+  .status-box {
+    min-width: 0;
+  }
+
+  .status-box label {
+    font-size: 12px;
+  }
+
+  .status-box select {
+    padding: 7px 10px;
+    font-size: 14px;
+  }
+
+  .job-order-summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    margin-top: 12px;
+    padding-top: 12px;
+  }
+
+  .job-order-summary strong,
+  .details-grid strong {
+    font-size: 10px;
+  }
+
+  .job-order-summary span,
+  .details-grid span {
+    font-size: 13px;
+  }
+
+  .job-order-details {
+    margin-top: 14px;
+    padding-top: 14px;
+  }
+
+  .job-order-details h3 {
+    margin: 14px 0 10px;
+    font-size: 15px;
+  }
+
+  .details-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .details-grid > div {
+    padding: 8px 10px;
+  }
+
+  .office-info-list {
+    gap: 6px;
+  }
+
+  .office-info-list span {
+    padding: 5px 9px;
+    font-size: 12px;
+  }
+
+  .delivery-date {
+    font-size: 12px;
+  }
+
+  /* ---------- SALES: SEARCH + FILTERS ---------- */
+
+  .sales-toolbar {
+    padding: 12px;
+    margin-bottom: 12px;
+    border-radius: 12px;
+  }
+
+  .sales-toolbar-header {
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+
+  .sales-toolbar-header h2 {
+    font-size: 16px;
+  }
+
+  .sales-search {
+    margin-bottom: 10px;
+  }
+
+  .sales-search-wrapper {
+    margin-bottom: 10px;
+  }
+
+  .sales-search,
+  .sales-search input {
+    height: 38px;
+    padding-top: 0;
+    padding-bottom: 0;
+    font-size: 14px;
+  }
+
+  .sales-filters {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    padding: 10px;
+  }
+
+  .sales-filter,
+  .filter-group {
+    gap: 4px;
+  }
+
+  .sales-filter label,
+  .filter-group label {
+    font-size: 11px;
+  }
+
+  .sales-filter select,
+  .sales-filter input,
+  .filter-group select,
+  .filter-group input {
+    height: 36px;
+    min-height: 36px;
+    padding: 0 8px;
+    font-size: 14px;
+  }
+
+  .clear-filters-button,
+  .clear-filter-button {
+    height: 36px;
+    min-height: 36px;
+    padding: 0 12px;
+    font-size: 12px;
+  }
+
+  .sales-filter-header {
+    gap: 10px;
+    margin-bottom: 12px;
+    padding-bottom: 10px;
+  }
+
+  .sales-filter-header h2 {
+    font-size: 16px;
+  }
+
+  .sales-filter-footer {
+    margin-top: 10px;
+    padding-top: 10px;
+    gap: 8px;
+  }
+
+  .sales-result-count {
+    margin-top: 10px;
+    padding-top: 8px;
+    font-size: 12px;
+  }
+
+  .sales-no-results {
+    padding: 24px 14px;
+    border-radius: 12px;
+  }
+
+  /* ---------- SALES STATISTICS ---------- */
+
+  .statistics-branch-selector select {
+    padding: 9px 11px;
+  }
+
+  .statistics-tabs {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+
+  .statistics-tab {
+    padding: 10px 12px;
+    border-radius: 10px;
+  }
+
+  .statistics-tab span {
+    font-size: 13px;
+  }
+
+  .statistics-tab small {
+    margin-top: 2px;
+    font-size: 11px;
+  }
+
+  .statistics-dashboard {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+
+  .statistics-card {
+    padding: 12px;
+    border-radius: 12px;
+  }
+
+  .statistics-card-label {
+    font-size: 12px;
+  }
+
+  .statistics-card-value {
+    margin-top: 6px;
+    font-size: 24px;
+  }
+
+  .statistics-card-help {
+    margin-top: 4px;
+    font-size: 11px;
+  }
+
+  .statistics-filter-bar {
+    padding: 9px 12px;
+    margin-bottom: 12px;
+    gap: 8px;
+    font-size: 13px;
+  }
+
+  .statistics-orders-list {
+    gap: 10px;
+  }
+
+  .statistics-order-card {
+    padding: 12px;
+    border-radius: 12px;
+  }
+
+  .statistics-order-header {
+    gap: 8px;
+  }
+
+  .statistics-order-header h3 {
+    font-size: 15px;
+  }
+
+  .statistics-order-summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    margin-top: 12px;
+    padding-top: 12px;
+  }
+
+  .statistics-order-summary span {
+    font-size: 13px;
+  }
+
+  .statistics-order-actions {
+    margin-top: 12px;
+  }
+
+  .statistics-order-details {
+    margin-top: 12px;
+    padding-top: 12px;
+  }
+
+  .statistics-status-list span {
+    padding: 5px 9px;
+    font-size: 12px;
+  }
+
+  /* ---------- USER MENU ---------- */
+
+  .user-info {
+    padding: 6px 10px;
+    font-size: 13px;
+  }
+
+  .user-dropdown {
+    width: 130px;
+  }
+
+  .logout-button {
+    padding: 9px 10px;
+    font-size: 13px;
+  }
+
+  /* ---------- ACCOUNTANT ---------- */
+
+  .accountant-page {
+    padding: 8px !important;
+  }
+
+  .accountant-header {
+    padding: 2px 0 12px;
+  }
+
+  .accountant-header h1 {
+    font-size: 22px;
+  }
+
+  .accountant-header p {
+    margin-top: 4px !important;
+    font-size: 13px;
+  }
+
+  .accountant-back-button {
+    min-height: 34px;
+    padding: 6px 12px !important;
+    font-size: 13px;
+  }
+
+  .accountant-toolbar {
+    padding: 10px;
+    margin: 12px 0 !important;
+    gap: 8px;
+  }
+
+  .accountant-tab {
+    min-height: 34px;
+    padding: 6px 12px !important;
+    font-size: 13px !important;
+  }
+
+  .accountant-search,
+  .accountant-filter {
+    min-height: 36px;
+    padding: 6px 11px !important;
+  }
+
+  .accountant-loading,
+  .accountant-empty {
+    min-height: 80px;
+  }
+
+  .accountant-jobs {
+    gap: 10px !important;
+  }
+
+  .accountant-job-card {
+    padding: 12px !important;
+    border-radius: 12px !important;
+  }
+
+  .accountant-job-header {
+    padding-bottom: 10px;
+  }
+
+  .accountant-job-header h2 {
+    font-size: 18px;
+  }
+
+  .accountant-job-header strong {
+    min-height: 24px;
+    padding: 2px 9px;
+    font-size: 11px;
+  }
+
+  .accountant-job-card small {
+    font-size: 11px;
+  }
+
+  .accountant-actions button,
+  .accountant-details button,
+  .accountant-page button {
+    min-height: 32px;
+    padding: 6px 10px;
+    font-size: 12px;
+  }
+
+  .accountant-details h3,
+  .accountant-subheading {
+    margin: 14px 0 8px !important;
+    font-size: 15px;
+  }
+
+  .accountant-items-table thead th,
+  .accountant-items-table tbody td {
+    padding: 8px 9px !important;
+    font-size: 12px;
+  }
+
+  .accountant-items-table tfoot th {
+    padding: 9px !important;
+    font-size: 13px;
+  }
+
+  .accountant-items-table input[type="number"] {
+    width: 110px !important;
+    min-height: 34px;
+  }
+
+  .accountant-summary-grid {
+    gap: 8px !important;
+  }
+
+  .accountant-summary-grid > div {
+    min-height: 0;
+    padding: 9px 11px;
+  }
+
+  .accountant-summary-grid strong {
+    margin-bottom: 3px;
+    font-size: 11px;
+  }
+
+  .accountant-summary-grid > div > div {
+    font-size: 15px;
+  }
+
+  .accountant-page [style*="position: fixed"] > div {
+    padding: 16px !important;
+    border-radius: 12px !important;
+  }
+
+  .accountant-page [style*="position: fixed"] h2 {
+    font-size: 18px;
+  }
+
+  .accountant-page [style*="position: fixed"] label {
+    margin-top: 10px;
+    font-size: 12px;
+  }
+
+  .accountant-page [style*="position: fixed"] input {
+    min-height: 36px;
+  }
+
+  /* ---------- HR / LEAVE ---------- */
+
+  .hr-container {
+    gap: 12px;
+  }
+
+  .hr-header {
+    gap: 10px;
+    padding: 0;
+  }
+
+  .hr-header h1 {
+    margin-bottom: 4px;
+    font-size: 20px;
+  }
+
+  .hr-eyebrow {
+    font-size: 10px;
+  }
+
+  .hr-subtitle {
+    font-size: 12px;
+  }
+
+  .hr-print-button {
+    min-height: 38px;
+    padding: 0 14px;
+    font-size: 12px;
+  }
+
+  .hr-filter-card {
+    padding: 12px;
+  }
+
+  .hr-filter-content {
+    gap: 8px;
+  }
+
+  .hr-filter-field input,
+  .clear-date-button {
+    height: 38px;
+    min-height: 38px;
+  }
+
+  .hr-card {
+    padding: 12px;
+    border-radius: 12px;
+  }
+
+  .hr-card-header {
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+
+  .hr-card-header h2 {
+    font-size: 17px;
+  }
+
+  .hr-card-header p:not(.section-eyebrow) {
+    font-size: 12px;
+  }
+
+  .hr-count {
+    min-width: 62px;
+    min-height: 46px;
+    padding: 6px 10px;
+    font-size: 17px;
+  }
+
+  .hr-table thead th,
+  .approved-table thead th {
+    padding: 10px 11px;
+    font-size: 10px;
+  }
+
+  .hr-table tbody td,
+  .approved-table tbody td {
+    padding: 10px 11px;
+    font-size: 12px;
+  }
+
+  .employee-avatar {
+    width: 30px;
+    height: 30px;
+    font-size: 11px;
+  }
+
+  .approve-button,
+  .reject-button {
+    min-width: 70px;
+    height: 30px;
+    font-size: 11px;
+  }
+
+  .hr-loading,
+  .hr-empty {
+    min-height: 110px;
+    padding: 14px;
+  }
+
+  /* ---------- MEASUREMENT SCHEDULE ---------- */
+
+  .measurement-schedule-header {
+    gap: 10px;
+  }
+
+  .measurement-schedule-back-button,
+  .measurement-go-home-button {
+    padding: 8px 14px;
+    font-size: 13px;
+  }
+
+  .measurement-page-header {
+    gap: 10px;
+  }
+
+  .measurement-schedule-success {
+    gap: 10px;
+    margin-bottom: 12px;
+    padding: 10px 12px;
+  }
+
+  .measurement-schedule-success-icon {
+    width: 28px;
+    height: 28px;
+    font-size: 14px;
+  }
+
+  .measurement-schedule-toolbar {
+    gap: 10px;
+    margin-bottom: 12px;
+    padding: 12px;
+  }
+
+  .measurement-schedule-search {
+    min-width: 0;
+  }
+
+  .measurement-schedule-search-input input {
+    min-height: 38px;
+    padding: 7px 11px 7px 34px;
+  }
+
+  .measurement-schedule-count {
+    min-width: 0;
+    padding: 8px 12px;
+  }
+
+  .measurement-schedule-count strong {
+    font-size: 18px;
+  }
+
+  .measurement-schedule-section {
+    padding: 12px;
+  }
+
+  .measurement-schedule-section-header {
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+
+  .measurement-schedule-section-header h2 {
+    font-size: 17px;
+  }
+
+  .measurement-schedule-list {
+    gap: 12px;
+  }
+
+  .measurement-schedule-card-top {
+    gap: 10px;
+    padding: 12px;
+  }
+
+  .measurement-customer {
+    gap: 10px;
+  }
+
+  .measurement-customer-avatar {
+    width: 38px;
+    height: 38px;
+    font-size: 15px;
+  }
+
+  .measurement-customer h3 {
+    font-size: 15px;
+  }
+
+  .measurement-customer p {
+    font-size: 12px;
+  }
+
+  .measurement-status-badge {
+    padding: 5px 10px;
+    font-size: 11px;
+  }
+
+  .measurement-info-section {
+    padding: 12px;
+  }
+
+  .measurement-info-section-title {
+    margin-bottom: 8px;
+    font-size: 12px;
+  }
+
+  .measurement-info-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .measurement-info-item {
+    padding: 8px 10px;
+  }
+
+  .measurement-info-label {
+    margin-bottom: 3px;
+    font-size: 10px;
+  }
+
+  .measurement-info-item strong {
+    font-size: 13px;
+  }
+
+  .measurement-card-footer {
+    gap: 10px;
+    padding: 12px;
+  }
+
+  .measurement-open-lead-button {
+    min-width: 0;
+    padding: 8px 12px;
+    font-size: 13px;
+  }
+
+  .measurement-remarks {
+    margin: 0 12px 12px;
+    padding: 10px 12px;
+  }
+
+  .measurement-schedule-empty {
+    min-height: 150px;
+    padding: 18px;
+  }
+
+  .measurement-completed-badge {
+    min-height: 32px;
+    padding: 0 11px;
+    font-size: 12px;
+  }
+}

@@ -648,3 +648,173 @@
     animation: none;
   }
 }
+/* =========================================
+   PHONE / TABLET: ALWAYS 3 COLUMNS
+========================================= */
+
+@media (max-width: 800px) {
+  .home-header {
+    padding: 20px;
+  }
+
+  .home-content {
+    padding: 30px 16px;
+  }
+
+  .department-grid {
+    grid-template-columns: repeat(3, 1fr);
+    gap: 12px;
+  }
+}
+
+/* Phones: smaller boxes so 3 fit comfortably */
+@media (max-width: 550px) {
+  .home-content {
+    padding: 24px 10px;
+  }
+
+  .department-grid {
+    gap: 8px;
+  }
+
+  .department-grid > * {
+    min-width: 0; /* lets long names shrink instead of stretching the box */
+  }
+
+  .department-card {
+    min-height: 105px;
+    padding: 10px 8px;
+    border-radius: 12px;
+    text-align: center;
+  }
+
+  .department-icon {
+    width: 34px;
+    height: 34px;
+    margin: 0 auto 8px;
+    border-radius: 10px;
+    font-size: 16px;
+  }
+
+  .department-name {
+    margin-bottom: 4px;
+    font-size: 12px;
+    line-height: 1.25;
+    overflow-wrap: anywhere;
+  }
+
+  .department-status {
+    font-size: 10px;
+  }
+
+  .department-badge {
+    top: -6px;
+    right: -6px;
+    min-width: 21px;
+    height: 21px;
+    padding: 0 5px;
+    font-size: 10px;
+  }
+}
+/* =========================================
+   PHONE: COMPACT TOP BAR + DUTY BOX
+========================================= */
+
+@media (max-width: 550px) {
+  .home-header {
+    min-height: 0;
+    padding: 12px 14px;
+    gap: 8px;
+  }
+
+  .home-header h1 {
+    font-size: 20px;
+  }
+
+  .home-header p {
+    margin-top: 2px;
+    font-size: 13px;
+  }
+
+  .user-info {
+    padding: 6px 12px;
+    font-size: 13px;
+  }
+
+  /* Duty box */
+  .duty-control {
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 10px;
+  }
+
+  .duty-control-info {
+    min-width: 0;
+    line-height: 1.2;
+  }
+
+  .duty-label {
+    font-size: 10px;
+  }
+
+  .duty-status {
+    margin-top: 1px;
+    font-size: 13px;
+  }
+
+  .duty-time {
+    margin-top: 1px;
+    font-size: 10px;
+  }
+
+  /* Buttons side by side instead of stacked */
+  .duty-buttons {
+    flex-wrap: nowrap;
+    gap: 6px;
+    width: 100%;
+  }
+
+  .duty-control .duty-button,
+  .duty-buttons .duty-button {
+    flex: 1;
+    width: auto;
+    min-width: 0;
+    min-height: 32px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    font-size: 12px;
+  }
+
+  .duty-buttons select {
+    height: 32px;
+    min-width: 0;
+    flex: 1;
+    padding: 0 24px 0 8px;
+    font-size: 12px;
+  }
+
+  /* Branch picker and messages */
+  .branch-selection {
+    padding: 10px;
+  }
+
+  .branch-selection select {
+    height: 34px;
+    font-size: 12px;
+  }
+
+  .confirm-start-duty-button {
+    min-height: 34px;
+    font-size: 12px;
+  }
+
+  .duty-message {
+    padding: 7px 10px;
+    font-size: 11px;
+  }
+
+  .duty-required-banner {
+    padding: 8px 10px;
+    font-size: 12px;
+  }
+}
