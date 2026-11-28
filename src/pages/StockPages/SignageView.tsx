@@ -53,6 +53,8 @@ const CATEGORIES = [
   'LED',
 'Reflective Tapes',
 'Double Sided Tapes',
+'Gum',
+'Pasting Tools',
   
 ] as const
 
