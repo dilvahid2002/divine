@@ -23,6 +23,7 @@ type MomentoDoc = {
   imageUrl: string
   imagePublicId: string
   price?: string
+  category: string // '' for old items saved before categories existed
 }
 
 type PriceInfo = { code: string; name: string; price: string }
@@ -35,6 +36,21 @@ type MomentoCard = MomentoDoc & {
   totalStock: number
   isDuplicate: boolean
 }
+
+// =========================================
+// CONSTANTS
+// =========================================
+
+const CATEGORIES = [
+  'Trophy',
+  'Glass Momento',
+  'Wood Momento',
+  'Multi Wood Momento',
+  'Flag Trophy',
+] as const
+
+const ALL_CATEGORIES = 'All'
+const UNCATEGORIZED = 'Uncategorized' // old items that have no category yet
 
 // =========================================
 // HELPERS
@@ -130,6 +146,7 @@ function MomentoView() {
   const [bathery, setBathery] = useState<Map<string, { stock: number; barcode: string }>>(new Map())
 
   const [search, setSearch] = useState('')
+  const [categoryFilter, setCategoryFilter] = useState<string>(ALL_CATEGORIES)
   const [loading, setLoading] = useState(true)
   const [message, setMessage] = useState('')
   const [messageType, setMessageType] = useState<'success' | 'error'>('success')
@@ -140,6 +157,7 @@ function MomentoView() {
   const [saving, setSaving] = useState(false)
   const [deletingDocId, setDeletingDocId] = useState('')
   const [formItemCode, setFormItemCode] = useState('')
+  const [formCategory, setFormCategory] = useState('')
   const [formBarcode, setFormBarcode] = useState('')
   const [formPrice, setFormPrice] = useState('')
   const [formFile, setFormFile] = useState<File | null>(null)
@@ -177,6 +195,8 @@ function MomentoView() {
             imageUrl: String(data.imageUrl ?? ''),
             imagePublicId: String(data.imagePublicId ?? ''),
             price: String(data.price ?? ''),
+            // Old documents have no category field => ''
+            category: String(data.category ?? ''),
           }
         }),
       )
@@ -292,13 +312,27 @@ function MomentoView() {
 
   const filteredCards = useMemo(() => {
     const query = search.trim().toLowerCase()
-    if (!query) return cards
-    return cards.filter(item =>
-      [item.name, item.price, item.barcode, item.itemCode].some(value =>
+    return cards.filter(item => {
+      const matchesCategory =
+        categoryFilter === ALL_CATEGORIES ||
+        (categoryFilter === UNCATEGORIZED ? !item.category : item.category === categoryFilter)
+      if (!matchesCategory) return false
+      if (!query) return true
+      return [item.name, item.price, item.barcode, item.itemCode, item.category].some(value =>
         value.toLowerCase().includes(query),
-      ),
-    )
-  }, [cards, search])
+      )
+    })
+  }, [cards, search, categoryFilter])
+
+  // Number of items per category (old items without a category count as "Uncategorized")
+  const categoryCounts = useMemo(() => {
+    const counts = new Map<string, number>()
+    cards.forEach(item => {
+      const key = item.category || UNCATEGORIZED
+      counts.set(key, (counts.get(key) ?? 0) + 1)
+    })
+    return counts
+  }, [cards])
 
   // Live hint inside the form: shows what was found for the typed item code
   const formMatch = useMemo(() => {
@@ -317,6 +351,7 @@ function MomentoView() {
   const openForm = () => {
     setEditingItem(null)
     setFormItemCode('')
+    setFormCategory('')
     setFormBarcode('')
     setFormPrice('')
     setFormFile(null)
@@ -329,6 +364,7 @@ function MomentoView() {
   const openEditForm = (item: MomentoDoc) => {
     setEditingItem(item)
     setFormItemCode(item.itemCode)
+    setFormCategory(item.category)
     setFormBarcode(item.barcode)
     setFormPrice(item.price || prices.get(normalizeCode(item.itemCode))?.price || '')
     setFormFile(null)
@@ -496,6 +532,8 @@ function MomentoView() {
 
     const itemCode = formItemCode.trim()
     if (!itemCode) return setFormError('Item code is required.')
+    // Required when adding. When editing, old items may still have no category.
+    if (!editingItem && !formCategory) return setFormError('Please select a category.')
     if (!formFile && !editingItem?.imageUrl) {
       return setFormError('Please choose an image.')
     }
@@ -535,6 +573,7 @@ function MomentoView() {
 
       const payload = {
         itemCode,
+        category: formCategory,
         barcode: formBarcode.trim(),
         price: formPrice.trim(),
         imageUrl: uploadedImage?.url ?? editingItem?.imageUrl ?? '',
@@ -610,7 +649,7 @@ function MomentoView() {
           <div className="price-search">
             <input
               type="text"
-              placeholder="Search name, price, barcode or item code..."
+              placeholder="Search name, price, barcode, category or item code..."
               value={search}
               onChange={event => setSearch(event.target.value)}
             />
@@ -620,12 +659,31 @@ function MomentoView() {
           </div>
         </div>
 
+        {/* CATEGORY FILTERS */}
+        <div className="momento-filters">
+          {[ALL_CATEGORIES, ...CATEGORIES, UNCATEGORIZED]
+            .filter(cat => cat !== UNCATEGORIZED || (categoryCounts.get(UNCATEGORIZED) ?? 0) > 0)
+            .map(cat => (
+              <button
+                key={cat}
+                type="button"
+                className={categoryFilter === cat ? 'momento-chip momento-chip-active' : 'momento-chip'}
+                onClick={() => setCategoryFilter(cat)}
+              >
+                {cat}
+                <span>{cat === ALL_CATEGORIES ? cards.length : categoryCounts.get(cat) ?? 0}</span>
+              </button>
+            ))}
+        </div>
+
         {/* ITEM BOXES */}
         {loading ? (
           <div className="price-empty">Loading momentos...</div>
         ) : filteredCards.length === 0 ? (
           <div className="price-empty">
-            {search ? 'No matching items found.' : 'No momentos yet. Click "Add Momento" to add one.'}
+            {search || categoryFilter !== ALL_CATEGORIES
+              ? 'No matching items found.'
+              : 'No momentos yet. Click "Add Momento" to add one.'}
           </div>
         ) : (
           <div className="momento-grid">
@@ -642,6 +700,10 @@ function MomentoView() {
                 <div className="momento-body">
                   {item.name && <p className="momento-name">{item.name}</p>}
                   <dl className="momento-details">
+                    <div>
+                      <dt>Category</dt>
+                      <dd>{item.category || UNCATEGORIZED}</dd>
+                    </div>
                     <div>
                       <dt>Item code</dt>
                       <dd>{item.itemCode}</dd>
@@ -755,6 +817,24 @@ function MomentoView() {
                 {formMatch.inStock ? ' Stock data found.' : ' No stock data found.'}
               </p>
             )}
+
+            <label>
+              Category {editingItem ? '' : '*'}
+              <select
+                value={formCategory}
+                onChange={event => setFormCategory(event.target.value)}
+                required={!editingItem}
+              >
+                <option value="">
+                  {editingItem ? 'Not set yet – choose a category' : 'Select category'}
+                </option>
+                {CATEGORIES.map(cat => (
+                  <option key={cat} value={cat}>
+                    {cat}
+                  </option>
+                ))}
+              </select>
+            </label>
 
             <label>
               Price (₹)
@@ -918,6 +998,42 @@ function MomentoView() {
         .momento-stock-out { color: #b91c1c !important; }
         .momento-branches { margin: 8px 0 0; font-size: 12px; color: #94a3b8; }
 
+        .momento-filters {
+          display: flex;
+          gap: 8px;
+          flex-wrap: wrap;
+          margin-bottom: 16px;
+        }
+        .momento-chip {
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+          padding: 7px 12px;
+          border: 1px solid #cbd5e1;
+          background: #fff;
+          color: #334155;
+          border-radius: 999px;
+          font-size: 13px;
+          font-weight: 600;
+          cursor: pointer;
+        }
+        .momento-chip span {
+          background: #f1f5f9;
+          color: #64748b;
+          border-radius: 999px;
+          padding: 1px 7px;
+          font-size: 11px;
+        }
+        .momento-chip-active {
+          background: #1d4ed8;
+          border-color: #1d4ed8;
+          color: #fff;
+        }
+        .momento-chip-active span {
+          background: rgba(255, 255, 255, 0.2);
+          color: #fff;
+        }
+
         .momento-overlay {
           position: fixed;
           inset: 0;
@@ -952,6 +1068,13 @@ function MomentoView() {
           border: 1px solid #cbd5e1;
           border-radius: 8px;
           font-size: 14px;
+        }
+        .momento-form select {
+          padding: 10px 12px;
+          border: 1px solid #cbd5e1;
+          border-radius: 8px;
+          font-size: 14px;
+          background: #fff;
         }
         .momento-preview {
           width: 100%;
