@@ -376,15 +376,23 @@ function StockView() {
           <div className="stock-refresh-area">
 
   {/* MOMETO Navigation Button */}
+  <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
   <button
     type="button"
     className="price-upload-button"
     onClick={() => navigate('/departments/MomentoView')}
   >
-    MOMETO
+    Momento
   </button>
 
-  
+  <button
+    type="button"
+    className="price-upload-button"
+    onClick={() => navigate('/departments/SignageView')}
+  >
+    Signage View
+  </button>
+</div>
 
 </div>
         </div>

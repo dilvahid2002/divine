@@ -37,7 +37,8 @@ import MeasurementSchedule from './pages/departments/MeasurementSchedule'
 // PRICE VIEW
 import PriceView from './pages/departments/priceView'
 import StockView from './pages/departments/StockView'
-import MomentoView from './pages/departments/MomentoView'
+import MomentoView from './pages/StockPages/MomentoView'
+import SignageView from './pages/StockPages/SignageView'
 import Todo from './pages/departments/todo'
 import './App.css'
 
@@ -242,7 +243,8 @@ function App() {
               <LiveProduction user={currentUser} />
             </DepartmentRoute>
           } />
-
+<Route path="/departments/MomentoView" element={<MomentoView />} />
+<Route path="/departments/SignageView" element={<SignageView />} />
           <Route path="/attandance" element={<Navigate to="/attendance" replace />} />
 
           <Route path="*" element={<Navigate to="/" replace />} />
