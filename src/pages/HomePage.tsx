@@ -20,6 +20,8 @@ import { clearRememberedUser } from './authStorage'
 
 import FaceVerifyModal from './FaceVerifyModal'
 
+import { preloadFace } from './faceRecognition'
+
 interface HomePageProps {
   user: {
     name: string
@@ -326,6 +328,11 @@ function HomePage({
   /* which duty action is waiting for face verification */
   const [faceAction, setFaceAction] =
     useState<'start' | 'end' | 'resume' | null>(null)
+
+  /* load face models + reference photo in the background */
+  useEffect(() => {
+    preloadFace(user.username)
+  }, [user.username])
 
   const [selectedBranch, setSelectedBranch] =
     useState('')

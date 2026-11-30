@@ -5,11 +5,7 @@ import { useEffect, useRef, useState } from 'react'
 import {
   addDoc,
   collection,
-  getDocs,
-  limit,
-  query,
   serverTimestamp,
-  where,
 } from 'firebase/firestore'
 
 import { db } from '../firebase'
@@ -17,7 +13,7 @@ import { db } from '../firebase'
 import {
   faceDistance,
   getLiveDescriptor,
-  getReferenceDescriptor,
+  getReferenceFor,
   loadFaceModels,
   MATCH_THRESHOLD,
   REQUIRED_MATCHES,
@@ -33,7 +29,7 @@ interface FaceVerifyModalProps {
 }
 
 const TIMEOUT_MS = 30000
-const FRAME_INTERVAL_MS = 500
+const FRAME_INTERVAL_MS = 0 // detection time itself is the throttle
 
 function FaceVerifyModal({
   open,
@@ -71,7 +67,7 @@ function FaceVerifyModal({
         }
 
         stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: 'user', width: { ideal: 640 } },
+          video: { facingMode: 'user', width: { ideal: 480 } },
           audio: false,
         })
 
@@ -88,40 +84,16 @@ function FaceVerifyModal({
 
         setMessage('Loading face recognition…')
 
-        // 2. reference photo of the logged-in user
-        const snap = await getDocs(
-          query(
-            collection(db, 'users'),
-            where('username', '==', user.username),
-            limit(1),
-          ),
-        )
+        // 2. reference descriptor (instant if preloaded by HomePage)
+        const reference = await getReferenceFor(user.username)
+        if (cancelled) return
 
-        const photoUrl = String(
-          snap.docs[0]?.data().photoUrl ?? '',
-        )
-
-        if (!photoUrl) {
-          fail(
-            'No reference photo is saved for your account. Ask the admin to add one in User Manager.',
-          )
+        if (typeof reference === 'string') {
+          fail(reference)
           return
         }
 
-        // 3. models + reference descriptor
         await loadFaceModels()
-        if (cancelled) return
-
-        const reference = await getReferenceDescriptor(photoUrl)
-        if (cancelled) return
-
-        if (!reference) {
-          fail(
-            'No clear face was found in your reference photo. Ask the admin to retake it.',
-          )
-          return
-        }
-
         setMessage('Look straight at the camera…')
 
         // 4. match loop

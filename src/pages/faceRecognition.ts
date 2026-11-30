@@ -1,5 +1,15 @@
 import * as faceapi from '@vladmandic/face-api'
 
+import {
+  collection,
+  getDocs,
+  limit,
+  query,
+  where,
+} from 'firebase/firestore'
+
+import { db } from '../firebase'
+
 // Model files must be copied to  public/models  (see setup notes).
 const MODEL_URL = '/models'
 
@@ -7,7 +17,7 @@ const MODEL_URL = '/models'
 export const MATCH_THRESHOLD = 0.5
 
 // Consecutive matching frames required before the face is accepted.
-export const REQUIRED_MATCHES = 3
+export const REQUIRED_MATCHES = 2
 
 let modelsPromise: Promise<void> | null = null
 
@@ -72,11 +82,17 @@ export type LiveResult =
   | { status: 'face'; descriptor: Float32Array }
 
 /** Face descriptor of the current camera frame. */
+const liveOptions = () =>
+  new faceapi.TinyFaceDetectorOptions({
+    inputSize: 224, // smaller = much faster
+    scoreThreshold: 0.5,
+  })
+
 export const getLiveDescriptor = async (
   video: HTMLVideoElement,
 ): Promise<LiveResult> => {
   const results = await faceapi
-    .detectAllFaces(video, detectorOptions())
+    .detectAllFaces(video, liveOptions())
     .withFaceLandmarks()
     .withFaceDescriptors()
 
@@ -88,3 +104,58 @@ export const getLiveDescriptor = async (
 
 export const faceDistance = (a: Float32Array, b: Float32Array) =>
   faceapi.euclideanDistance(a, b)
+
+/*
+ * Reference descriptor cache: the photo is downloaded and analysed
+ * only once per user per page load (kept in memory only, never saved).
+ */
+const referenceCache = new Map<string, Promise<Float32Array | string>>()
+
+/** Resolves to the descriptor, or a string with the error message. */
+export const getReferenceFor = (
+  username: string,
+): Promise<Float32Array | string> => {
+  const cached = referenceCache.get(username)
+  if (cached) return cached
+
+  const promise = (async () => {
+    const snap = await getDocs(
+      query(
+        collection(db, 'users'),
+        where('username', '==', username),
+        limit(1),
+      ),
+    )
+
+    const photoUrl = String(snap.docs[0]?.data().photoUrl ?? '')
+
+    if (!photoUrl) {
+      return 'No reference photo is saved for your account. Ask the admin to add one in User Manager.'
+    }
+
+    await loadFaceModels()
+
+    const descriptor = await getReferenceDescriptor(photoUrl)
+
+    return (
+      descriptor ??
+      'No clear face was found in your reference photo. Ask the admin to retake it.'
+    )
+  })()
+
+  referenceCache.set(username, promise)
+
+  // do not keep failures / error messages cached, so "Try again" retries
+  promise
+    .then((value) => {
+      if (typeof value === 'string') referenceCache.delete(username)
+    })
+    .catch(() => referenceCache.delete(username))
+
+  return promise
+}
+
+/** Call early (e.g. when the home page opens) so Start Duty is instant. */
+export const preloadFace = (username: string) => {
+  void getReferenceFor(username).catch(() => undefined)
+}
