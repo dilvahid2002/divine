@@ -18,6 +18,8 @@ import { db } from '../firebase'
 
 import { clearRememberedUser } from './authStorage'
 
+import FaceVerifyModal from './FaceVerifyModal'
+
 interface HomePageProps {
   user: {
     name: string
@@ -320,6 +322,10 @@ function HomePage({
 
   const [dutyMessage, setDutyMessage] =
     useState('')
+
+  /* which duty action is waiting for face verification */
+  const [faceAction, setFaceAction] =
+    useState<'start' | 'end' | 'resume' | null>(null)
 
   const [selectedBranch, setSelectedBranch] =
     useState('')
@@ -1229,7 +1235,7 @@ function HomePage({
    * =========================================================
    */
 
-  const handleStartDuty =
+  const runStartDuty =
     async () => {
       if (dutyBusy) return
 
@@ -1415,7 +1421,7 @@ function HomePage({
    * =========================================================
    */
 
-  const handleEndDuty =
+  const runEndDuty =
     async () => {
       if (
         dutyBusy ||
@@ -1732,7 +1738,7 @@ function HomePage({
    * =========================================================
    */
 
-  const handleResumeDuty =
+  const runResumeDuty =
     async () => {
       if (
         dutyBusy ||
@@ -1949,6 +1955,58 @@ function HomePage({
    * DEPARTMENT NAVIGATION
    * =========================================================
    */
+
+  /*
+   * =========================================================
+   * FACE VERIFICATION GATE
+   *
+   * Start / End / Resume Duty first open the face check.
+   * The real duty logic (run...Duty) only runs after the
+   * camera face matches the user's reference photo.
+   * =========================================================
+   */
+
+  const handleStartDuty = () => {
+    if (dutyBusy) return
+
+    /* validation failures show their own message, no camera needed */
+    if (
+      duty.status !== 'Not Started' ||
+      !selectedBranch
+    ) {
+      void runStartDuty()
+      return
+    }
+
+    setFaceAction('start')
+  }
+
+  const handleEndDuty = () => {
+    if (dutyBusy || duty.status !== 'Working') return
+
+    setFaceAction('end')
+  }
+
+  const handleResumeDuty = () => {
+    if (dutyBusy || duty.status !== 'Ended') return
+
+    if (duty.dutyDate !== getTodayDate()) {
+      void runResumeDuty()
+      return
+    }
+
+    setFaceAction('resume')
+  }
+
+  const handleFaceVerified = () => {
+    const action = faceAction
+
+    setFaceAction(null)
+
+    if (action === 'start') void runStartDuty()
+    if (action === 'end') void runEndDuty()
+    if (action === 'resume') void runResumeDuty()
+  }
 
   const handleDepartmentClick =
     (role: string) => {
@@ -2371,6 +2429,20 @@ function HomePage({
       {/* ===================================================
           MAIN CONTENT
           =================================================== */}
+
+      <FaceVerifyModal
+        open={faceAction !== null}
+        user={user}
+        actionLabel={
+          faceAction === 'start'
+            ? 'Start Duty'
+            : faceAction === 'end'
+              ? 'End Duty'
+              : 'Resume Duty'
+        }
+        onVerified={handleFaceVerified}
+        onCancel={() => setFaceAction(null)}
+      />
 
       <main className="home-content">
 
