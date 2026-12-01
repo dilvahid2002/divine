@@ -11,6 +11,7 @@ import {
 import { db } from '../firebase'
 import './UserManager.css'
 import PhotoCropper, { type CropView } from './PhotoCropper'
+import { clearRememberedUser } from './authStorage'
 import {
   getCurrentFix,
   MAX_CALIBRATION_ACCURACY_M,
@@ -601,6 +602,12 @@ function UserManager() {
     setError('')
   }
 
+  const handleLogout = () => {
+    // Forget the saved "Remember me" login
+    clearRememberedUser()
+    window.location.href = '/'
+  }
+
   const handleRoleChange = (role: string) => {
     setRoles((currentRoles) => {
       if (currentRoles.includes(role)) {
@@ -783,13 +790,24 @@ function UserManager() {
           <p>Manage users and their accounts</p>
         </div>
 
-        <button
-          type="button"
-          className="create-user-button"
-          onClick={openCreateForm}
-        >
-          + Create User
-        </button>
+        <div className="um-header-actions">
+          <button
+            type="button"
+            className="create-user-button"
+            onClick={openCreateForm}
+          >
+            + Create User
+          </button>
+
+          <button
+            type="button"
+            className="um-logout-button"
+            onClick={handleLogout}
+          >
+            <span className="um-logout-icon">↪</span>
+            <span>Logout</span>
+          </button>
+        </div>
       </header>
 
       <main className="user-manager-content">
