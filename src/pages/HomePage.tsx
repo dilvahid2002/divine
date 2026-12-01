@@ -22,7 +22,7 @@ import FaceVerifyModal from './FaceVerifyModal'
 
 import ProfilePane from './ProfilePane'
 
-import { preloadFace } from './faceRecognition'
+import LoadingOverlay from './LoadingOverlay'
 
 import {
   checkPunchLocation,
@@ -339,11 +339,6 @@ function HomePage({
   /* distance in metres when a punch is refused for being too far (null = no popup) */
   const [farDistance, setFarDistance] =
     useState<number | null>(null)
-
-  /* load face models + reference photo in the background */
-  useEffect(() => {
-    preloadFace(user.username)
-  }, [user.username])
 
   const [selectedBranch, setSelectedBranch] =
     useState('')
@@ -2502,6 +2497,20 @@ function HomePage({
             </button>
           </div>
         </div>
+      )}
+
+      {/* ===================================================
+          LOADING: shown while waiting on Firestore or GPS
+          =================================================== */}
+
+      {(dutyLoading || dutyBusy) && (
+        <LoadingOverlay
+          message={
+            dutyLoading
+              ? 'Connecting, please wait…'
+              : dutyMessage || 'Saving your duty…'
+          }
+        />
       )}
 
       <main className="home-content">
