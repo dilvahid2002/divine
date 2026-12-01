@@ -9,10 +9,12 @@ import {
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   onSnapshot,
   setDoc,
   Timestamp,
+  updateDoc,
 } from 'firebase/firestore'
 
 import {
@@ -1192,22 +1194,13 @@ function AttendanceReg() {
         employee.id,
       )
 
-      const updatedDailySessions = {
-        ...(employee.duty.dailySessions || {}),
-      }
-
-      delete updatedDailySessions[date]
-
-      await setDoc(
-        employeeRef,
-        {
-          dailySessions:
-            updatedDailySessions,
-        },
-        {
-          merge: true,
-        },
-      )
+      /*
+       * setDoc with merge keeps removed keys,
+       * so the date has to be deleted explicitly.
+       */
+      await updateDoc(employeeRef, {
+        [`dailySessions.${date}`]: deleteField(),
+      })
 
       setMessage(
         'Punch deleted successfully.',

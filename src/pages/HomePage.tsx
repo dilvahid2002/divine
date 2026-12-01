@@ -20,7 +20,14 @@ import { clearRememberedUser } from './authStorage'
 
 import FaceVerifyModal from './FaceVerifyModal'
 
+import ProfilePane from './ProfilePane'
+
 import { preloadFace } from './faceRecognition'
+
+import {
+  checkPunchLocation,
+  PUNCH_RADIUS_M,
+} from './punchLocation.ts'
 
 interface HomePageProps {
   user: {
@@ -329,6 +336,10 @@ function HomePage({
   const [faceAction, setFaceAction] =
     useState<'start' | 'end' | 'resume' | null>(null)
 
+  /* distance in metres when a punch is refused for being too far (null = no popup) */
+  const [farDistance, setFarDistance] =
+    useState<number | null>(null)
+
   /* load face models + reference photo in the background */
   useEffect(() => {
     preloadFace(user.username)
@@ -341,9 +352,6 @@ function HomePage({
     showBranchDropdown,
     setShowBranchDropdown,
   ] = useState(false)
-
-  const [showUserMenu, setShowUserMenu] =
-    useState(false)
 
   /*
    * Number of PENDING tasks assigned to the logged-in user
@@ -1973,6 +1981,39 @@ function HomePage({
    * =========================================================
    */
 
+  /*
+   * Location check first (only for users with "Current location only"),
+   * then the face check.
+   */
+  const requestPunch = async (
+    action: 'start' | 'end' | 'resume',
+  ) => {
+    setDutyBusy(true)
+    setDutyMessage('Checking your location…')
+
+    try {
+      const check = await checkPunchLocation(user.username)
+
+      if (!check.allowed) {
+        setDutyMessage(check.message)
+
+        if (check.distance !== undefined) {
+          setFarDistance(check.distance)
+        }
+
+        return
+      }
+
+      setDutyMessage('')
+      setFaceAction(action)
+    } catch (error) {
+      console.error(error)
+      setDutyMessage('Could not check your location. Please try again.')
+    } finally {
+      setDutyBusy(false)
+    }
+  }
+
   const handleStartDuty = () => {
     if (dutyBusy) return
 
@@ -1985,13 +2026,13 @@ function HomePage({
       return
     }
 
-    setFaceAction('start')
+    void requestPunch('start')
   }
 
   const handleEndDuty = () => {
     if (dutyBusy || duty.status !== 'Working') return
 
-    setFaceAction('end')
+    void requestPunch('end')
   }
 
   const handleResumeDuty = () => {
@@ -2002,7 +2043,7 @@ function HomePage({
       return
     }
 
-    setFaceAction('resume')
+    void requestPunch('resume')
   }
 
   const handleFaceVerified = () => {
@@ -2076,8 +2117,6 @@ function HomePage({
    */
 
   const handleLogout = () => {
-    setShowUserMenu(false)
-
     // Forget the saved "Remember me" login
     clearRememberedUser()
 
@@ -2358,78 +2397,15 @@ function HomePage({
         )}
 
         {/* =================================================
-            USER MENU
+            PROFILE SIDE PANE
             ================================================= */}
 
-        <div className="user-menu-container">
-
-          <button
-            type="button"
-            className="user-info"
-            onClick={() =>
-              setShowUserMenu(
-                !showUserMenu,
-              )
-            }
-          >
-
-            <span>
-              {user.name}
-            </span>
-
-            <span className="user-arrow">
-              {showUserMenu
-                ? '▲'
-                : '▼'}
-            </span>
-
-          </button>
-
-          {showUserMenu && (
-
-            <div className="user-dropdown">
-
-              {/* =========================================
-                  MY ATTENDANCE
-                  ========================================= */}
-
-              <button
-                type="button"
-                className="my-attendance-button"
-                onClick={
-                  handleMyAttendanceClick
-                }
-              >
-                My Attendance
-              </button>
-
-              {/* =========================================
-                  LOGOUT
-                  ========================================= */}
-
-              <button
-                type="button"
-                className="logout-button"
-                onClick={
-                  handleLogout
-                }
-              >
-
-                <span className="logout-icon">
-                  ↪
-                </span>
-
-                <span>
-                  Logout
-                </span>
-
-              </button>
-
-            </div>
-
-          )}
-
-        </div>
+        <ProfilePane
+          name={user.name}
+          username={user.username}
+          onMyAttendance={handleMyAttendanceClick}
+          onLogout={handleLogout}
+        />
 
       </header>
 
@@ -2450,6 +2426,83 @@ function HomePage({
         onVerified={handleFaceVerified}
         onCancel={() => setFaceAction(null)}
       />
+
+      {/* ===================================================
+          TOO FAR FROM OFFICE WARNING
+          =================================================== */}
+
+      {farDistance !== null && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 3000,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 16,
+            background: 'rgba(15, 23, 42, 0.6)',
+          }}
+        >
+          <div
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="far-title"
+            aria-describedby="far-text"
+            style={{
+              width: '100%',
+              maxWidth: 360,
+              boxSizing: 'border-box',
+              padding: 24,
+              borderRadius: 14,
+              borderTop: '6px solid #dc2626',
+              background: '#fff',
+              color: '#1e293b',
+              textAlign: 'center',
+            }}
+          >
+            <div aria-hidden="true" style={{ fontSize: 40 }}>
+              ⚠️
+            </div>
+
+            <h3 id="far-title" style={{ margin: '8px 0', color: '#b91c1c' }}>
+              Too far to punch
+            </h3>
+
+            <p id="far-text" style={{ margin: '0 0 8px', lineHeight: 1.5 }}>
+              You are{' '}
+              <strong>
+                {farDistance.toLocaleString('en-IN')} m
+                {farDistance >= 1000
+                  ? ` (${(farDistance / 1000).toFixed(2)} km)`
+                  : ''}
+              </strong>{' '}
+              far from home position / Office.
+            </p>
+
+            <p style={{ margin: '0 0 18px', fontSize: 13, color: '#64748b' }}>
+              Move within {PUNCH_RADIUS_M} m and try again.
+            </p>
+
+            <button
+              type="button"
+              autoFocus
+              onClick={() => setFarDistance(null)}
+              style={{
+                padding: '10px 32px',
+                border: 'none',
+                borderRadius: 8,
+                background: '#dc2626',
+                color: '#fff',
+                fontWeight: 600,
+                cursor: 'pointer',
+              }}
+            >
+              OK
+            </button>
+          </div>
+        </div>
+      )}
 
       <main className="home-content">
 

@@ -10,6 +10,12 @@ import {
 } from 'firebase/firestore'
 import { db } from '../firebase'
 import './UserManager.css'
+import PhotoCropper, { type CropView } from './PhotoCropper'
+import {
+  getCurrentFix,
+  MAX_CALIBRATION_ACCURACY_M,
+  PUNCH_RADIUS_M,
+} from './punchLocation'
 
 interface User {
   id: string
@@ -19,6 +25,11 @@ interface User {
   roles: string[]
   photoUrl: string
   photoPublicId: string
+  officialPhotoUrl: string
+  officialPhotoPublicId: string
+  punchLocationOnly: boolean
+  punchLat: number | null
+  punchLng: number | null
 }
 
 const availableRoles = [
@@ -43,6 +54,11 @@ const availableRoles = [
 
 // Cloudinary folder for the reference photos (must match the folder name in Cloudinary).
 const PROFILE_FOLDER = 'User Profiles'
+
+// Official profile photo (shown in the user list, NOT used for face verification).
+const OFFICIAL_FOLDER = 'Official Photos'
+const OFFICIAL_MAX_MB = 5
+const OFFICIAL_TYPES = ['image/jpeg', 'image/png', 'image/webp']
 
 // Reference photo quality limits. Tune these if the checks are too strict / too loose.
 const MIN_PHOTO_SIZE = 480 // px, the square photo must be at least this wide
@@ -163,7 +179,12 @@ async function checkPhoto(canvas: HTMLCanvasElement): Promise<PhotoCheck> {
   return { issues, notes }
 }
 
-async function uploadProfilePhoto(file: File, username: string) {
+async function uploadPhoto(
+  file: File,
+  username: string,
+  folder: string,
+  prefix: string,
+) {
   const cloudName = import.meta.env.VITE_CLOUDINARY_CLOUD_NAME
   const preset = import.meta.env.VITE_CLOUDINARY_UPLOAD_PRESET
 
@@ -174,8 +195,8 @@ async function uploadProfilePhoto(file: File, username: string) {
   const form = new FormData()
   form.append('file', file)
   form.append('upload_preset', preset)
-  form.append('folder', PROFILE_FOLDER)
-  form.append('public_id', `user-${slugify(username)}-${Date.now()}`)
+  form.append('folder', folder)
+  form.append('public_id', `${prefix}-${slugify(username)}-${Date.now()}`)
 
   const response = await fetch(
     `https://api.cloudinary.com/v1_1/${cloudName}/image/upload`,
@@ -188,6 +209,18 @@ async function uploadProfilePhoto(file: File, username: string) {
 
   const data = await response.json()
   return { url: data.secure_url as string, publicId: data.public_id as string }
+}
+
+// Accepts "latitude, longitude", the format Google Maps copies.
+const parsePoint = (value: string) => {
+  const parts = value.split(',').map((part) => part.trim())
+  if (parts.length !== 2 || parts.some((part) => part === '')) return null
+
+  const [lat, lng] = parts.map(Number)
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null
+  if (Math.abs(lat) > 90 || Math.abs(lng) > 180) return null
+
+  return { lat, lng }
 }
 
 // =========================================
@@ -210,6 +243,16 @@ function UserManager() {
   const [photoPreview, setPhotoPreview] = useState('')
   const [consent, setConsent] = useState(false)
 
+  // official profile photo
+  const [officialFile, setOfficialFile] = useState<File | null>(null)
+  const [officialPreview, setOfficialPreview] = useState('')
+  const [removeOfficial, setRemoveOfficial] = useState(false)
+  // cropping: the original image and its last position, so it can be re-adjusted
+  const [officialSource, setOfficialSource] = useState<File | null>(null)
+  const [officialView, setOfficialView] = useState<CropView | undefined>()
+  const [cropFile, setCropFile] = useState<File | null>(null)
+  const [showPassword, setShowPassword] = useState(false)
+
   // camera
   const [showCamera, setShowCamera] = useState(false)
   const [cameraError, setCameraError] = useState('')
@@ -219,6 +262,13 @@ function UserManager() {
   const [shotCheck, setShotCheck] = useState<PhotoCheck | null>(null)
   const [checking, setChecking] = useState(false)
   const videoRef = useRef<HTMLVideoElement>(null)
+
+  // punch location
+  const [punchOnly, setPunchOnly] = useState(false)
+  const [punchPoint, setPunchPoint] = useState('')
+  const [calibrating, setCalibrating] = useState(false)
+  const [calibrationInfo, setCalibrationInfo] = useState('')
+  const calibrationRun = useRef(0)
 
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
@@ -242,6 +292,11 @@ function UserManager() {
             roles: Array.isArray(data.roles) ? data.roles : [],
             photoUrl: String(data.photoUrl ?? ''),
             photoPublicId: String(data.photoPublicId ?? ''),
+            officialPhotoUrl: String(data.officialPhotoUrl ?? ''),
+            officialPhotoPublicId: String(data.officialPhotoPublicId ?? ''),
+            punchLocationOnly: data.punchLocationOnly === true,
+            punchLat: typeof data.punchLat === 'number' ? data.punchLat : null,
+            punchLng: typeof data.punchLng === 'number' ? data.punchLng : null,
           }
         })
 
@@ -268,6 +323,17 @@ function UserManager() {
     setPhotoPreview(objectUrl)
     return () => URL.revokeObjectURL(objectUrl)
   }, [photoFile])
+
+  // Local preview of the chosen official photo
+  useEffect(() => {
+    if (!officialFile) {
+      setOfficialPreview('')
+      return
+    }
+    const objectUrl = URL.createObjectURL(officialFile)
+    setOfficialPreview(objectUrl)
+    return () => URL.revokeObjectURL(objectUrl)
+  }, [officialFile])
 
   // Preview of the photo just taken (review step)
   useEffect(() => {
@@ -399,13 +465,104 @@ function UserManager() {
   }
 
   // =========================================
+  // PUNCH LOCATION ACTIONS
+  // =========================================
+
+  const resetPunchState = (user?: User) => {
+    calibrationRun.current += 1 // ignore any GPS request still running
+    setPunchOnly(user?.punchLocationOnly ?? false)
+    setPunchPoint(
+      user && user.punchLat !== null && user.punchLng !== null
+        ? `${user.punchLat}, ${user.punchLng}`
+        : '',
+    )
+    setCalibrating(false)
+    setCalibrationInfo('')
+  }
+
+  const calibrate = async () => {
+    const run = ++calibrationRun.current
+    setCalibrating(true)
+    setCalibrationInfo('Getting location...')
+
+    try {
+      const fix = await getCurrentFix()
+      if (run !== calibrationRun.current) return
+
+      if (fix.accuracy > MAX_CALIBRATION_ACCURACY_M) {
+        setCalibrationInfo(
+          `Not accurate enough (±${Math.round(fix.accuracy)} m). Use a phone with GPS on, or paste the coordinates.`,
+        )
+        return
+      }
+
+      setPunchPoint(`${fix.lat.toFixed(6)}, ${fix.lng.toFixed(6)}`)
+      setCalibrationInfo(
+        `Captured (±${Math.round(fix.accuracy)} m). Press Create/Update User to save.`,
+      )
+    } catch (locationError) {
+      if (run !== calibrationRun.current) return
+      setCalibrationInfo(
+        locationError instanceof Error ? locationError.message : 'Could not get location.',
+      )
+    } finally {
+      if (run === calibrationRun.current) setCalibrating(false)
+    }
+  }
+
+  // =========================================
   // FORM ACTIONS
   // =========================================
 
   const resetPhotoState = () => {
     setPhotoFile(null)
     setConsent(false)
+    setOfficialFile(null)
+    setRemoveOfficial(false)
+    setOfficialSource(null)
+    setOfficialView(undefined)
+    setCropFile(null)
+    setShowPassword(false)
     closeCamera()
+  }
+
+  const handleOfficialChange = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0]
+    event.target.value = '' // lets the same file be chosen again
+    if (!file) return
+
+    if (!OFFICIAL_TYPES.includes(file.type)) {
+      setError('Profile photo must be a JPG, PNG or WebP image.')
+      return
+    }
+
+    if (file.size > OFFICIAL_MAX_MB * 1024 * 1024) {
+      setError(`Profile photo must be smaller than ${OFFICIAL_MAX_MB} MB.`)
+      return
+    }
+
+    setError('')
+    setCropFile(file) // opens the crop window
+  }
+
+  const handleCropDone = (cropped: File, view: CropView) => {
+    setOfficialSource(cropFile)
+    setOfficialView(view)
+    setOfficialFile(cropped)
+    setRemoveOfficial(false)
+    setCropFile(null)
+  }
+
+  const handleCropError = (message: string) => {
+    setCropFile(null)
+    setError(message)
+  }
+
+  const handleRemoveOfficial = () => {
+    setOfficialFile(null)
+    setOfficialSource(null)
+    setOfficialView(undefined)
+    setRemoveOfficial(true)
   }
 
   const openCreateForm = () => {
@@ -415,6 +572,7 @@ function UserManager() {
     setPassword('')
     setRoles([])
     resetPhotoState()
+    resetPunchState()
     setError('')
     setShowForm(true)
   }
@@ -426,6 +584,7 @@ function UserManager() {
     setPassword(user.password)
     setRoles(user.roles)
     resetPhotoState()
+    resetPunchState(user)
     setError('')
     setShowForm(true)
   }
@@ -438,6 +597,7 @@ function UserManager() {
     setPassword('')
     setRoles([])
     resetPhotoState()
+    resetPunchState()
     setError('')
   }
 
@@ -476,7 +636,7 @@ function UserManager() {
     // New users must have a reference photo. Existing users (created before photos
     // existed) can still be edited without one, but a photo can be added.
     if (!editingUser && !photoFile) {
-      setError('Please take a profile photo.')
+      setError('Please take a face verification photo.')
       return
     }
 
@@ -497,12 +657,23 @@ function UserManager() {
       return
     }
 
+    const point = parsePoint(punchPoint)
+
+    if ((punchPoint.trim() && !point) || (punchOnly && !point)) {
+      setError('Enter a valid punch location as "latitude, longitude".')
+      return
+    }
+
     setSaving(true)
 
     try {
       // Upload only after every check passed, so no photo is wasted on a rejected save.
       const uploaded = photoFile
-        ? await uploadProfilePhoto(photoFile, username.trim())
+        ? await uploadPhoto(photoFile, username.trim(), PROFILE_FOLDER, 'user')
+        : null
+
+      const official = officialFile
+        ? await uploadPhoto(officialFile, username.trim(), OFFICIAL_FOLDER, 'official')
         : null
 
       const userData = {
@@ -510,6 +681,9 @@ function UserManager() {
         username: username.trim(),
         password: password,
         roles: roles,
+        punchLocationOnly: punchOnly,
+        punchLat: point?.lat ?? null,
+        punchLng: point?.lng ?? null,
         // Photo fields are only written when a new photo was taken,
         // so editing a user never wipes an existing photo.
         ...(uploaded
@@ -521,6 +695,14 @@ function UserManager() {
               faceConsentAt: serverTimestamp(),
             }
           : {}),
+        ...(official
+          ? {
+              officialPhotoUrl: official.url,
+              officialPhotoPublicId: official.publicId,
+            }
+          : removeOfficial
+            ? { officialPhotoUrl: '', officialPhotoPublicId: '' }
+            : {}),
       }
 
       if (editingUser) {
@@ -562,7 +744,36 @@ function UserManager() {
     }
   }
 
+  // While the pop-up is open: lock page scroll and close it with Escape
+  useEffect(() => {
+    if (!showForm) return
+    const previous = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    return () => {
+      document.body.style.overflow = previous
+    }
+  }, [showForm])
+
+  useEffect(() => {
+    if (!showForm || showCamera || cropFile || saving) return
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') closeForm()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+    // closeForm only resets state, so it is safe to leave out
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showForm, showCamera, cropFile, saving])
+
   const currentPhoto = photoPreview || (editingUser?.photoUrl ? optimizedUrl(editingUser.photoUrl, 400) : '')
+
+  const currentOfficial =
+    officialPreview ||
+    (!removeOfficial && editingUser?.officialPhotoUrl
+      ? optimizedUrl(editingUser.officialPhotoUrl, 400)
+      : '')
+
+  const allRolesSelected = availableRoles.every((role) => roles.includes(role))
 
   return (
     <div className="user-manager">
@@ -583,191 +794,7 @@ function UserManager() {
 
       <main className="user-manager-content">
 
-        {/* CREATE / EDIT FORM */}
-        {showForm && (
-          <div className="user-form-card">
-            <div className="form-header">
-              <div>
-                <h2>
-                  {editingUser
-                    ? 'Edit User'
-                    : 'Create User'}
-                </h2>
-
-                <p>
-                  {editingUser
-                    ? 'Update the user information.'
-                    : 'Enter the new user information.'}
-                </p>
-              </div>
-
-              <button
-                type="button"
-                className="close-button"
-                onClick={closeForm}
-              >
-                ×
-              </button>
-            </div>
-
-            <form onSubmit={handleSubmit}>
-              <div className="form-grid">
-
-                {/* NAME */}
-                <div className="form-group">
-                  <label htmlFor="name">
-                    Name
-                  </label>
-
-                  <input
-                    id="name"
-                    type="text"
-                    placeholder="Enter name"
-                    value={name}
-                    onChange={(event) =>
-                      setName(event.target.value)
-                    }
-                  />
-                </div>
-
-                {/* USERNAME */}
-                <div className="form-group">
-                  <label htmlFor="username">
-                    Username
-                  </label>
-
-                  <input
-                    id="username"
-                    type="text"
-                    placeholder="Enter username"
-                    value={username}
-                    onChange={(event) =>
-                      setUsername(event.target.value)
-                    }
-                  />
-                </div>
-
-                {/* PASSWORD */}
-                <div className="form-group">
-                  <label htmlFor="password">
-                    Password
-                  </label>
-
-                  <input
-                    id="password"
-                    type="password"
-                    placeholder="Enter password"
-                    value={password}
-                    onChange={(event) =>
-                      setPassword(event.target.value)
-                    }
-                  />
-                </div>
-
-              </div>
-
-              {/* PROFILE PHOTO */}
-              <div className="um-photo-section">
-                <label className="roles-title">
-                  Profile Photo {editingUser ? '(optional - take a new one to replace)' : '*'}
-                </label>
-
-                <div className="um-photo-row">
-                  <div className="um-photo-box">
-                    {currentPhoto ? (
-                      <img src={currentPhoto} alt="Profile" />
-                    ) : (
-                      <span>No photo</span>
-                    )}
-                  </div>
-
-                  <div className="um-photo-info">
-                    <button
-                      type="button"
-                      className="um-photo-button"
-                      onClick={openCamera}
-                      disabled={saving}
-                    >
-                      {currentPhoto ? 'Retake photo' : 'Take photo'}
-                    </button>
-                    <p>
-                      This photo is the reference image for face recognition. Face the
-                      camera in good light, one person only, no cap, mask or sunglasses.
-                    </p>
-                  </div>
-                </div>
-
-                {photoFile && (
-                  <label className="um-consent">
-                    <input
-                      type="checkbox"
-                      checked={consent}
-                      onChange={(event) => setConsent(event.target.checked)}
-                    />
-                    <span>
-                      This user has agreed that this photo is stored and used for face
-                      recognition.
-                    </span>
-                  </label>
-                )}
-              </div>
-
-              {/* ROLES */}
-              <div className="roles-section">
-                <label className="roles-title">
-                  Select Roles
-                </label>
-
-                <div className="roles-grid">
-                  {availableRoles.map((role) => (
-                    <label
-                      className="role-checkbox"
-                      key={role}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={roles.includes(role)}
-                        onChange={() =>
-                          handleRoleChange(role)
-                        }
-                      />
-
-                      <span>{role}</span>
-                    </label>
-                  ))}
-                </div>
-              </div>
-
-              {error && (
-                <div className="form-error">
-                  {error}
-                </div>
-              )}
-
-              <div className="form-actions">
-                <button
-                  type="button"
-                  className="cancel-button"
-                  onClick={closeForm}
-                >
-                  Cancel
-                </button>
-
-                <button
-                  type="submit"
-                  className="save-button"
-                  disabled={saving}
-                >
-                  {saving
-                    ? 'Saving...'
-                    : editingUser
-                      ? 'Update User'
-                      : 'Create User'}
-                </button>
-              </div>
-            </form>
-          </div>
-        )}
+        {!showForm && error && <div className="form-error um-page-error">{error}</div>}
 
         {/* USERS TABLE */}
         <div className="users-card">
@@ -814,15 +841,15 @@ function UserManager() {
                       <td>{index + 1}</td>
 
                       <td>
-                        {user.photoUrl ? (
+                        {user.officialPhotoUrl ? (
                           <img
                             className="um-avatar"
-                            src={optimizedUrl(user.photoUrl, 120)}
+                            src={optimizedUrl(user.officialPhotoUrl, 120)}
                             alt={user.name}
                             loading="lazy"
                           />
                         ) : (
-                          <span className="um-avatar um-avatar-empty" title="No reference photo yet">
+                          <span className="um-avatar um-avatar-empty" title="No profile photo yet">
                             {initialsOf(user.name)}
                           </span>
                         )}
@@ -884,6 +911,303 @@ function UserManager() {
           )}
         </div>
       </main>
+
+      {/* CREATE / EDIT POP-UP */}
+      {showForm && (
+        <div className="um-modal-overlay">
+          <div
+            className="um-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="um-modal-title"
+          >
+            <header className="um-modal-header">
+              <div>
+                <h2 id="um-modal-title">{editingUser ? 'Edit User' : 'Create User'}</h2>
+                <p>
+                  {editingUser
+                    ? `Update details for ${editingUser.name}.`
+                    : 'Add a new user account.'}
+                </p>
+              </div>
+
+              <button
+                type="button"
+                className="um-modal-close"
+                onClick={closeForm}
+                disabled={saving}
+                aria-label="Close"
+              >
+                ×
+              </button>
+            </header>
+
+            <form className="um-modal-form" onSubmit={handleSubmit}>
+              <div className="um-modal-body">
+                {/* LEFT: PHOTOS */}
+                <aside className="um-side">
+                  <section className="um-card um-card-center">
+                    <h3>Profile Photo</h3>
+                    <p className="um-hint">Passport size, 35 × 45 mm (optional)</p>
+
+                    <div className="um-official-box">
+                      {currentOfficial ? (
+                        <img src={currentOfficial} alt="Official profile" />
+                      ) : (
+                        <span>{initialsOf(name)}</span>
+                      )}
+                    </div>
+
+                    {officialSource && (
+                      <button
+                        type="button"
+                        className="um-link"
+                        onClick={() => setCropFile(officialSource)}
+                        disabled={saving}
+                      >
+                        Adjust position
+                      </button>
+                    )}
+
+                    <div className="um-button-row">
+                      <label className="um-btn um-btn-outline">
+                        {currentOfficial ? 'Change' : 'Upload photo'}
+                        <input
+                          type="file"
+                          className="um-file-input"
+                          accept={OFFICIAL_TYPES.join(',')}
+                          onChange={handleOfficialChange}
+                          disabled={saving}
+                        />
+                      </label>
+
+                      {currentOfficial && (
+                        <button
+                          type="button"
+                          className="um-btn um-btn-danger"
+                          onClick={handleRemoveOfficial}
+                          disabled={saving}
+                        >
+                          Remove
+                        </button>
+                      )}
+                    </div>
+
+                    <p className="um-hint">JPG, PNG or WebP, up to {OFFICIAL_MAX_MB} MB</p>
+                  </section>
+
+                  <section className="um-card um-card-center">
+                    <h3>Face Verification</h3>
+                    <p className="um-hint">
+                      Used for punching {editingUser ? '' : '(required)'}
+                    </p>
+
+                    <div className="um-face-box">
+                      {currentPhoto ? (
+                        <img src={currentPhoto} alt="Face reference" />
+                      ) : (
+                        <span>No photo</span>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      className="um-btn um-btn-outline"
+                      onClick={openCamera}
+                      disabled={saving}
+                    >
+                      {currentPhoto ? 'Retake photo' : 'Take photo'}
+                    </button>
+
+                    <p className="um-hint">
+                      Good light, one person, no cap, mask or sunglasses.
+                    </p>
+
+                    {photoFile && (
+                      <label className="um-consent">
+                        <input
+                          type="checkbox"
+                          checked={consent}
+                          onChange={(event) => setConsent(event.target.checked)}
+                        />
+                        <span>
+                          This user has agreed that this photo is stored and used for face
+                          recognition.
+                        </span>
+                      </label>
+                    )}
+                  </section>
+                </aside>
+
+                {/* RIGHT: DETAILS */}
+                <div className="um-main">
+                  <section className="um-card">
+                    <h3>Account Details</h3>
+
+                    <div className="um-fields">
+                      <div className="um-field um-field-wide">
+                        <label htmlFor="um-name">Full name</label>
+                        <input
+                          id="um-name"
+                          type="text"
+                          placeholder="Enter name"
+                          value={name}
+                          onChange={(event) => setName(event.target.value)}
+                        />
+                      </div>
+
+                      <div className="um-field">
+                        <label htmlFor="um-username">Username</label>
+                        <input
+                          id="um-username"
+                          type="text"
+                          placeholder="Enter username"
+                          autoComplete="off"
+                          value={username}
+                          onChange={(event) => setUsername(event.target.value)}
+                        />
+                      </div>
+
+                      <div className="um-field">
+                        <label htmlFor="um-password">Password</label>
+                        <div className="um-password">
+                          <input
+                            id="um-password"
+                            type={showPassword ? 'text' : 'password'}
+                            placeholder="Enter password"
+                            autoComplete="new-password"
+                            value={password}
+                            onChange={(event) => setPassword(event.target.value)}
+                          />
+                          <button type="button" onClick={() => setShowPassword(!showPassword)}>
+                            {showPassword ? 'Hide' : 'Show'}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </section>
+
+                  <section className="um-card">
+                    <div className="um-card-head">
+                      <h3>Roles</h3>
+                      <button
+                        type="button"
+                        className="um-link"
+                        onClick={() => setRoles(allRolesSelected ? [] : [...availableRoles])}
+                      >
+                        {allRolesSelected ? 'Clear all' : 'Select all'}
+                      </button>
+                    </div>
+
+                    <div className="um-roles">
+                      {availableRoles.map((role) => (
+                        <label
+                          className={roles.includes(role) ? 'um-role selected' : 'um-role'}
+                          key={role}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={roles.includes(role)}
+                            onChange={() => handleRoleChange(role)}
+                          />
+                          <span>{role}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </section>
+
+                  <section className="um-card">
+                    <h3>Punch Location</h3>
+
+                    <label className="um-toggle">
+                      <input
+                        type="checkbox"
+                        checked={punchOnly}
+                        onChange={(event) => setPunchOnly(event.target.checked)}
+                      />
+                      <span>Allow punching only within {PUNCH_RADIUS_M} m of this point</span>
+                    </label>
+
+                    <div className="um-field">
+                      <label htmlFor="um-punch-point">Central point (latitude, longitude)</label>
+                      <input
+                        id="um-punch-point"
+                        type="text"
+                        placeholder="latitude, longitude"
+                        value={punchPoint}
+                        onChange={(event) => {
+                          setPunchPoint(event.target.value)
+                          setCalibrationInfo('')
+                        }}
+                      />
+                    </div>
+
+                    <div className="um-button-row um-button-row-start">
+                      <button
+                        type="button"
+                        className="um-btn um-btn-outline"
+                        onClick={() => void calibrate()}
+                        disabled={calibrating || saving}
+                      >
+                        {calibrating ? 'Locating...' : 'Use my current location'}
+                      </button>
+
+                      {parsePoint(punchPoint) && (
+                        <a
+                          className="um-link"
+                          href={`https://www.google.com/maps?q=${encodeURIComponent(punchPoint)}`}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          View on Google Maps
+                        </a>
+                      )}
+                    </div>
+
+                    {calibrationInfo && (
+                      <p className="um-hint" role="status">
+                        {calibrationInfo}
+                      </p>
+                    )}
+                  </section>
+                </div>
+              </div>
+
+              <footer className="um-modal-footer">
+                {error && (
+                  <div className="um-modal-error" role="alert">
+                    {error}
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  className="cancel-button"
+                  onClick={closeForm}
+                  disabled={saving}
+                >
+                  Cancel
+                </button>
+
+                <button type="submit" className="save-button" disabled={saving}>
+                  {saving ? 'Saving...' : editingUser ? 'Update User' : 'Create User'}
+                </button>
+              </footer>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* CROP WINDOW */}
+      {cropFile && (
+        <PhotoCropper
+          file={cropFile}
+          initialView={cropFile === officialSource ? officialView : undefined}
+          onCancel={() => setCropFile(null)}
+          onDone={handleCropDone}
+          onError={handleCropError}
+        />
+      )}
 
       {/* CAMERA WINDOW */}
       {showCamera && (
@@ -973,208 +1297,6 @@ function UserManager() {
           </div>
         </div>
       )}
-
-      <style>{`
-        .um-photo-section {
-          margin-top: 20px;
-          display: grid;
-          gap: 10px;
-        }
-        .um-photo-row {
-          display: flex;
-          align-items: center;
-          gap: 16px;
-          flex-wrap: wrap;
-        }
-        .um-photo-box {
-          width: 96px;
-          height: 96px;
-          border-radius: 50%;
-          overflow: hidden;
-          flex-shrink: 0;
-          background: #f1f5f9;
-          border: 2px solid #cbd5e1;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          color: #94a3b8;
-          font-size: 12px;
-          text-align: center;
-        }
-        .um-photo-box img {
-          width: 100%;
-          height: 100%;
-          object-fit: cover;
-          display: block;
-        }
-        .um-photo-info {
-          display: grid;
-          gap: 8px;
-          max-width: 420px;
-        }
-        .um-photo-info p {
-          margin: 0;
-          font-size: 12px;
-          color: #64748b;
-          line-height: 1.45;
-        }
-        .um-photo-button {
-          justify-self: start;
-          padding: 10px 18px;
-          border: 1px solid #2563eb;
-          border-radius: 8px;
-          background: #eff6ff;
-          color: #1d4ed8;
-          font-size: 14px;
-          font-weight: 600;
-          cursor: pointer;
-        }
-        .um-photo-button:disabled {
-          opacity: 0.55;
-          cursor: not-allowed;
-        }
-        .um-consent {
-          display: flex;
-          align-items: flex-start;
-          gap: 10px;
-          padding: 10px 12px;
-          border: 1px solid #fde68a;
-          border-radius: 8px;
-          background: #fffbeb;
-          color: #92400e;
-          font-size: 13px;
-          line-height: 1.4;
-          cursor: pointer;
-        }
-        .um-consent input {
-          margin-top: 2px;
-          width: 16px;
-          height: 16px;
-          flex-shrink: 0;
-        }
-
-        .um-avatar {
-          width: 40px;
-          height: 40px;
-          border-radius: 50%;
-          object-fit: cover;
-          display: block;
-        }
-        .um-avatar-empty {
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          background: #e2e8f0;
-          color: #64748b;
-          font-size: 13px;
-          font-weight: 700;
-        }
-
-        .um-camera-overlay {
-          position: fixed;
-          inset: 0;
-          z-index: 2000;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          padding: 16px;
-          background: rgba(15, 23, 42, 0.6);
-        }
-        .um-camera {
-          width: 100%;
-          max-width: 460px;
-          max-height: 95vh;
-          overflow-y: auto;
-          box-sizing: border-box;
-          padding: 20px;
-          border-radius: 14px;
-          background: #fff;
-          display: grid;
-          gap: 12px;
-        }
-        .um-camera h2 {
-          margin: 0;
-          font-size: 19px;
-          color: #1e293b;
-        }
-        .um-camera-frame {
-          position: relative;
-          width: 100%;
-          aspect-ratio: 1 / 1;
-          border-radius: 12px;
-          overflow: hidden;
-          background: #0f172a;
-        }
-        .um-camera-media {
-          width: 100%;
-          height: 100%;
-          object-fit: cover;
-          display: block;
-        }
-        /* Mirror only the live preview (feels natural); the saved photo is NOT mirrored */
-        .um-camera-video {
-          transform: scaleX(-1);
-        }
-        .um-face-guide {
-          position: absolute;
-          top: 12%;
-          left: 20%;
-          width: 60%;
-          height: 76%;
-          border: 3px dashed rgba(255, 255, 255, 0.85);
-          border-radius: 50%;
-          box-shadow: 0 0 0 999px rgba(15, 23, 42, 0.25);
-          pointer-events: none;
-        }
-        .um-camera-tip {
-          margin: 0;
-          font-size: 13px;
-          color: #475569;
-          text-align: center;
-        }
-        .um-check-list {
-          margin: 0;
-          padding: 10px 12px 10px 28px;
-          border-radius: 8px;
-          font-size: 13px;
-          line-height: 1.45;
-        }
-        .um-check-bad {
-          background: #fef2f2;
-          border: 1px solid #fecaca;
-          color: #b91c1c;
-        }
-        .um-check-note {
-          background: #f8fafc;
-          border: 1px solid #e2e8f0;
-          color: #64748b;
-        }
-        .um-check-ok {
-          padding: 10px 12px;
-          border-radius: 8px;
-          background: #f0fdf4;
-          border: 1px solid #bbf7d0;
-          color: #166534;
-          font-size: 13px;
-          font-weight: 600;
-        }
-        .um-camera-actions {
-          display: flex;
-          justify-content: flex-end;
-          gap: 8px;
-          flex-wrap: wrap;
-        }
-
-        @media (max-width: 600px) {
-          .um-camera {
-            padding: 14px;
-          }
-          .um-photo-box {
-            width: 80px;
-            height: 80px;
-          }
-        }
-      `}</style>
     </div>
   )
 }
