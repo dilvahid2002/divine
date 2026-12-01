@@ -44,11 +44,29 @@ const detectorOptions = () =>
     scoreThreshold: 0.5,
   })
 
+/** Downloads the photo; falls back to an <img> with CORS if fetch() is blocked. */
+const loadImage = async (url: string): Promise<HTMLImageElement> => {
+  try {
+    return await faceapi.fetchImage(url)
+  } catch (fetchError) {
+    console.warn('fetchImage failed, trying <img> fallback:', fetchError)
+
+    return new Promise((resolve, reject) => {
+      const img = new Image()
+      img.crossOrigin = 'anonymous'
+      img.onload = () => resolve(img)
+      img.onerror = () =>
+        reject(new Error('Could not download the reference photo.'))
+      img.src = url + (url.includes('?') ? '&' : '?') + 'fv=' + Date.now()
+    })
+  }
+}
+
 /** Face descriptor of the stored reference photo (Cloudinary URL). */
 export const getReferenceDescriptor = async (
   photoUrl: string,
 ): Promise<Float32Array | null> => {
-  const image = await faceapi.fetchImage(photoUrl)
+  const image = await loadImage(photoUrl)
 
   // Work on a smaller copy (max 640px): the detector is more reliable on it
   const scale = Math.min(1, 640 / Math.max(image.width, image.height))

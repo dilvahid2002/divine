@@ -27,7 +27,9 @@ import LoadingOverlay from './LoadingOverlay'
 import {
   checkPunchLocation,
   PUNCH_RADIUS_M,
-} from './punchLocation.ts'
+} from './punchLocation'
+
+import { preloadFace } from './faceRecognition'
 
 interface HomePageProps {
   user: {
@@ -339,6 +341,11 @@ function HomePage({
   /* distance in metres when a punch is refused for being too far (null = no popup) */
   const [farDistance, setFarDistance] =
     useState<number | null>(null)
+
+  /* load face models + reference photo in the background */
+  useEffect(() => {
+    preloadFace(user.username)
+  }, [user.username])
 
   const [selectedBranch, setSelectedBranch] =
     useState('')

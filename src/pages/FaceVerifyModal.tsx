@@ -85,7 +85,20 @@ function FaceVerifyModal({
         setMessage('Loading face recognition…')
 
         // 2. reference descriptor (instant if preloaded by HomePage)
-        const reference = await getReferenceFor(user.username)
+        const reference = await Promise.race([
+          getReferenceFor(user.username),
+          new Promise<never>((_, reject) =>
+            window.setTimeout(
+              () =>
+                reject(
+                  new Error(
+                    'Loading your reference photo took too long. Check the internet connection.',
+                  ),
+                ),
+              30000,
+            ),
+          ),
+        ])
         if (cancelled) return
 
         if (typeof reference === 'string') {
@@ -96,7 +109,7 @@ function FaceVerifyModal({
         await loadFaceModels()
         setMessage('Look straight at the camera…')
 
-        // 4. match loop
+        // 3. match loop
         const startedAt = Date.now()
         let matches = 0
         let bestDistance = 1
@@ -159,10 +172,22 @@ function FaceVerifyModal({
 
         void tick()
       } catch (error) {
-        console.error(error)
-        fail(
-          'Could not start face verification. Allow camera access and check that the model files are installed.',
-        )
+        console.error('Face verification error:', error)
+
+        const errorName = error instanceof DOMException ? error.name : ''
+        const detail =
+          error instanceof Error && error.message ? error.message : String(error)
+
+        if (
+          errorName === 'NotAllowedError' ||
+          errorName === 'NotFoundError' ||
+          errorName === 'NotReadableError'
+        ) {
+          fail('Could not open the camera. Allow camera access and close other apps using it.')
+        } else {
+          // shows the real reason instead of a generic message
+          fail(`Face verification failed: ${detail}`)
+        }
       }
     }
 

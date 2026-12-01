@@ -76,7 +76,7 @@ export const distanceMeters = (
 export interface PunchCheck {
   allowed: boolean
   message: string
-  /** Set only when the punch is refused for being outside the radius (metres). */
+  /** metres from the calibrated location, set only when the punch is too far */
   distance?: number
 }
 
@@ -141,10 +141,10 @@ export const checkPunchLocation = async (
   if (distance > PUNCH_RADIUS_M) {
     return {
       allowed: false,
-      distance: Math.round(distance),
       message: `You are about ${Math.round(
         distance,
       )} m away from your punch location. You must be within ${PUNCH_RADIUS_M} m to punch.`,
+      distance: Math.round(distance),
     }
   }
 
