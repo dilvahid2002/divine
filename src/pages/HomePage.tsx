@@ -88,6 +88,9 @@ interface DutySession {
 
 const dutyCollection = 'duty_sessions'
 
+/* Never block the page longer than this (ms) if a loader fails to finish */
+const INITIAL_LOAD_TIMEOUT_MS = 20000
+
 const dutyBranches = [
   'Sulthan Bathery',
   'Kalpetta',
@@ -279,6 +282,65 @@ const isPrinterPending = (data: OrderData): boolean => {
 
 /*
  * =========================================================
+ * FORMAT TIME
+ * =========================================================
+ */
+
+const formatDuration = (seconds: number) => {
+  const safe = Math.max(0, Math.floor(seconds || 0))
+
+  const hours = String(Math.floor(safe / 3600)).padStart(2, '0')
+  const minutes = String(Math.floor((safe % 3600) / 60)).padStart(2, '0')
+  const secondsPart = String(safe % 60).padStart(2, '0')
+
+  return `${hours}:${minutes}:${secondsPart}`
+}
+
+/*
+ * =========================================================
+ * WORKED TIMER
+ *
+ * Owns the 1-second tick, so ONLY this small text re-renders
+ * every second instead of the whole page (department grid,
+ * buttons, header...). Works across midnight because it uses
+ * the session start timestamp, not the calendar date.
+ * =========================================================
+ */
+
+function WorkedTimer({
+  storedSeconds,
+  startedAt,
+  active,
+}: {
+  storedSeconds: number
+  startedAt: Timestamp | null | undefined
+  active: boolean
+}) {
+  const [, setTick] = useState(0)
+
+  useEffect(() => {
+    if (!active) return
+
+    const intervalId = window.setInterval(() => {
+      setTick((tick) => tick + 1)
+    }, 1000)
+
+    return () => window.clearInterval(intervalId)
+  }, [active])
+
+  const running =
+    active && startedAt
+      ? Math.max(
+          0,
+          Math.floor((Date.now() - startedAt.toMillis()) / 1000),
+        )
+      : 0
+
+  return <>{formatDuration(Number(storedSeconds || 0) + running)}</>
+}
+
+/*
+ * =========================================================
  * COMPONENT
  * =========================================================
  */
@@ -334,6 +396,33 @@ function HomePage({
   const [dutyMessage, setDutyMessage] =
     useState('')
 
+  /*
+   * =========================================================
+   * STARTUP LOADER FLAGS
+   *
+   * One flag per startup loader. The loading overlay stays
+   * up until ALL of them are ready (or the safety timeout
+   * fires).
+   * =========================================================
+   */
+
+  const [todosReady, setTodosReady] =
+    useState(false)
+
+  const [departmentReady, setDepartmentReady] =
+    useState(false)
+
+  const [faceReady, setFaceReady] =
+    useState(false)
+
+  /*
+   * Latches to true once, so the startup overlay never
+   * re-appears later (e.g. when the date changes at midnight
+   * and dutyLoading flips back to true).
+   */
+  const [initialLoadDone, setInitialLoadDone] =
+    useState(false)
+
   /* which duty action is waiting for face verification */
   const [faceAction, setFaceAction] =
     useState<'start' | 'end' | 'resume' | null>(null)
@@ -342,9 +431,30 @@ function HomePage({
   const [farDistance, setFarDistance] =
     useState<number | null>(null)
 
-  /* load face models + reference photo in the background */
+  /*
+   * Load face models + reference photo in the background.
+   * faceReady becomes true when preloadFace finishes
+   * (or fails), so the overlay can wait for it.
+   *
+   * NOTE: preloadFace should return a Promise that resolves
+   * when the models and reference photo are loaded.
+   */
   useEffect(() => {
-    preloadFace(user.username)
+    let cancelled = false
+
+    setFaceReady(false)
+
+    Promise.resolve(preloadFace(user.username))
+      .catch((error) => {
+        console.error('Face preload failed:', error)
+      })
+      .finally(() => {
+        if (!cancelled) setFaceReady(true)
+      })
+
+    return () => {
+      cancelled = true
+    }
   }, [user.username])
 
   const [selectedBranch, setSelectedBranch] =
@@ -395,10 +505,14 @@ function HomePage({
    *
    * Listens to todos assigned to this user and counts the
    * ones that are not finished.
+   *
+   * todosReady becomes true on the first snapshot (or error).
    * =========================================================
    */
 
   useEffect(() => {
+    setTodosReady(false)
+
     const todosQuery = query(
       collection(db, 'todos'),
       where(
@@ -419,6 +533,7 @@ function HomePage({
           ).length
 
         setPendingTodoCount(pending)
+        setTodosReady(true)
       },
 
       (error) => {
@@ -428,6 +543,7 @@ function HomePage({
         )
 
         setPendingTodoCount(0)
+        setTodosReady(true)
       },
     )
 
@@ -442,6 +558,10 @@ function HomePage({
    * pending work for the departments this user has.
    * Only subscribes if the user has at least one of
    * these roles.
+   *
+   * departmentReady becomes true once BOTH collections have
+   * delivered their first snapshot (or errored). Users with
+   * none of these roles have nothing to wait for.
    * =========================================================
    */
 
@@ -459,8 +579,11 @@ function HomePage({
 
     if (!wantsDesigner && !wantsCutting && !wantsPrinter) {
       setDepartmentPending({})
+      setDepartmentReady(true)
       return
     }
+
+    setDepartmentReady(false)
 
     const me: PendingUser = {
       name: user.name,
@@ -469,6 +592,15 @@ function HomePage({
 
     let jobOrders: OrderData[] = []
     let measurements: OrderData[] = []
+
+    let jobOrdersLoaded = false
+    let measurementsLoaded = false
+
+    const markLoaded = () => {
+      if (jobOrdersLoaded && measurementsLoaded) {
+        setDepartmentReady(true)
+      }
+    }
 
     const count = (
       test: (data: OrderData, source: OrderSource) => boolean,
@@ -500,7 +632,32 @@ function HomePage({
         )
       }
 
-      setDepartmentPending(next)
+      /* keep the old object when nothing changed -> no re-render */
+      setDepartmentPending((previous) => {
+        const keys = Object.keys(next)
+
+        const same =
+          keys.length === Object.keys(previous).length &&
+          keys.every((key) => previous[key] === next[key])
+
+        return same ? previous : next
+      })
+    }
+
+    /*
+     * After the first load, job_orders / measurements can change
+     * many times a second. Batch them into one recalculation per
+     * 400 ms so the main thread stays free for clicks and hover.
+     */
+    let recalcTimer: number | undefined
+
+    const scheduleRecalculate = () => {
+      if (recalcTimer !== undefined) return
+
+      recalcTimer = window.setTimeout(() => {
+        recalcTimer = undefined
+        recalculate()
+      }, 400)
     }
 
     const unsubscribeJobOrders = onSnapshot(
@@ -510,7 +667,14 @@ function HomePage({
         jobOrders = snapshot.docs.map((document) =>
           document.data(),
         )
-        recalculate()
+
+        if (!jobOrdersLoaded) {
+          jobOrdersLoaded = true
+          recalculate()
+          markLoaded()
+        } else {
+          scheduleRecalculate()
+        }
       },
 
       (error) => {
@@ -519,7 +683,9 @@ function HomePage({
           error,
         )
         jobOrders = []
+        jobOrdersLoaded = true
         recalculate()
+        markLoaded()
       },
     )
 
@@ -530,7 +696,14 @@ function HomePage({
         measurements = snapshot.docs.map((document) =>
           document.data(),
         )
-        recalculate()
+
+        if (!measurementsLoaded) {
+          measurementsLoaded = true
+          recalculate()
+          markLoaded()
+        } else {
+          scheduleRecalculate()
+        }
       },
 
       (error) => {
@@ -539,15 +712,52 @@ function HomePage({
           error,
         )
         measurements = []
+        measurementsLoaded = true
         recalculate()
+        markLoaded()
       },
     )
 
     return () => {
       unsubscribeJobOrders()
       unsubscribeMeasurements()
+
+      if (recalcTimer !== undefined) {
+        window.clearTimeout(recalcTimer)
+      }
     }
   }, [userRolesKey, user.name, user.username])
+
+  /*
+   * =========================================================
+   * STARTUP OVERLAY CONTROL
+   *
+   * allReady = every startup loader has finished.
+   *
+   * initialLoadDone only ever flips to true, so the overlay
+   * does not come back when dutyLoading toggles again
+   * (for example at midnight).
+   * =========================================================
+   */
+
+  const allReady =
+    !dutyLoading &&
+    todosReady &&
+    departmentReady &&
+    faceReady
+
+  useEffect(() => {
+    if (allReady) setInitialLoadDone(true)
+  }, [allReady])
+
+  /* Safety net: never block the page forever if a loader fails */
+  useEffect(() => {
+    const timeoutId = window.setTimeout(() => {
+      setInitialLoadDone(true)
+    }, INITIAL_LOAD_TIMEOUT_MS)
+
+    return () => window.clearTimeout(timeoutId)
+  }, [])
 
   /*
    * =========================================================
@@ -1128,123 +1338,6 @@ function HomePage({
     user.name,
     user.username,
   ])
-
-  /*
-   * =========================================================
-   * LIVE TIMER
-   *
-   * This continues working after midnight.
-   *
-   * Example:
-   *
-   * Monday 23:59:59
-   * Tuesday 00:00:00
-   * Tuesday 01:00:00
-   *
-   * The timer keeps counting because it uses
-   * currentSessionStartedAt rather than today's date.
-   * =========================================================
-   */
-
-  useEffect(() => {
-    const intervalId =
-      window.setInterval(() => {
-        setDuty((current) => {
-          if (
-            current.status !==
-              'Working' ||
-            !current.currentSessionStartedAt
-          ) {
-            return current
-          }
-
-          /*
-           * Force a state refresh every second.
-           *
-           * The actual elapsed time is calculated from
-           * currentSessionStartedAt.
-           */
-          return {
-            ...current,
-          }
-        })
-      }, 1000)
-
-    return () => {
-      window.clearInterval(
-        intervalId,
-      )
-    }
-  }, [])
-
-  /*
-   * =========================================================
-   * FORMAT TIME
-   * =========================================================
-   */
-
-  const formatDuration = (
-    seconds: number,
-  ) => {
-    const safe = Math.max(
-      0,
-      Math.floor(seconds || 0),
-    )
-
-    const hours = String(
-      Math.floor(safe / 3600),
-    ).padStart(2, '0')
-
-    const minutes = String(
-      Math.floor(
-        (safe % 3600) / 60,
-      ),
-    ).padStart(2, '0')
-
-    const secondsPart = String(
-      safe % 60,
-    ).padStart(2, '0')
-
-    return `${hours}:${minutes}:${secondsPart}`
-  }
-
-  /*
-   * =========================================================
-   * CURRENT WORKED TIME
-   *
-   * Works across midnight.
-   * =========================================================
-   */
-
-  const currentWorkedSeconds = () => {
-    const stored =
-      Number(
-        duty.totalWorkedSeconds || 0,
-      )
-
-    if (
-      duty.status === 'Working' &&
-      duty.currentSessionStartedAt
-    ) {
-      const runningSeconds =
-        Math.max(
-          0,
-          Math.floor(
-            (
-              Date.now() -
-              duty.currentSessionStartedAt.toMillis()
-            ) / 1000,
-          ),
-        )
-
-      return (
-        stored +
-        runningSeconds
-      )
-    }
-
-    return stored
-  }
 
   /*
    * =========================================================
@@ -1969,12 +2062,6 @@ function HomePage({
 
   /*
    * =========================================================
-   * DEPARTMENT NAVIGATION
-   * =========================================================
-   */
-
-  /*
-   * =========================================================
    * FACE VERIFICATION GATE
    *
    * Start / End / Resume Duty first open the face check.
@@ -2057,6 +2144,12 @@ function HomePage({
     if (action === 'end') void runEndDuty()
     if (action === 'resume') void runResumeDuty()
   }
+
+  /*
+   * =========================================================
+   * DEPARTMENT NAVIGATION
+   * =========================================================
+   */
 
   const handleDepartmentClick =
     (role: string) => {
@@ -2160,6 +2253,22 @@ function HomePage({
 
   /*
    * =========================================================
+   * OVERLAY MESSAGE
+   *
+   * Shows which startup loader is still running.
+   * =========================================================
+   */
+
+  const overlayMessage = !initialLoadDone
+    ? dutyLoading
+      ? 'Connecting, please wait…'
+      : !todosReady || !departmentReady
+        ? 'Loading your work…'
+        : 'Preparing face verification…'
+    : dutyMessage || 'Saving your duty…'
+
+  /*
+   * =========================================================
    * PAGE
    * =========================================================
    */
@@ -2226,9 +2335,11 @@ function HomePage({
 
                 <span className="duty-time">
                   Worked{' '}
-                  {formatDuration(
-                    currentWorkedSeconds(),
-                  )}
+                  <WorkedTimer
+                    storedSeconds={duty.totalWorkedSeconds}
+                    startedAt={duty.currentSessionStartedAt}
+                    active={duty.status === 'Working'}
+                  />
                 </span>
               </>
             )}
@@ -2507,17 +2618,18 @@ function HomePage({
       )}
 
       {/* ===================================================
-          LOADING: shown while waiting on Firestore or GPS
+          LOADING OVERLAY
+
+          Startup: stays up until the duty document, todos,
+          department counters and face models have ALL loaded
+          (or the safety timeout fires).
+
+          After startup: shown only while saving a duty action
+          or checking GPS (dutyBusy).
           =================================================== */}
 
-      {(dutyLoading || dutyBusy) && (
-        <LoadingOverlay
-          message={
-            dutyLoading
-              ? 'Connecting, please wait…'
-              : dutyMessage || 'Saving your duty…'
-          }
-        />
+      {(!initialLoadDone || dutyBusy) && (
+        <LoadingOverlay message={overlayMessage} />
       )}
 
       <main className="home-content">
