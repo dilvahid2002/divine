@@ -14,7 +14,6 @@ import {
 } from 'firebase/firestore'
 
 import { useNavigate } from 'react-router-dom'
-
 import { db } from '../../firebase'
 import './Department.css'
 
@@ -115,6 +114,8 @@ interface MeasurementJob {
   workStatus: WorkStatus
   statuses: Statuses
   createdAt?: unknown
+  finishedAt?: unknown
+  droppedAt?: unknown
 }
 
 interface AssignmentDraft {
@@ -154,6 +155,9 @@ const getStatus = (value: unknown): JobStatus => {
 }
 
 const getBranch = (value: unknown): string => getString(value)
+
+const getTime = (value: unknown): number =>
+  value instanceof Timestamp ? value.toMillis() : 0
 
 const DATE_OPTIONS: Intl.DateTimeFormatOptions = {
   day: '2-digit',
@@ -318,6 +322,8 @@ const createMeasurementJob = (
     },
 
     createdAt: data?.createdAt,
+    finishedAt: data?.finishedAt,
+    droppedAt: data?.droppedAt,
   }
 }
 
@@ -770,12 +776,15 @@ function LiveProduction({ user }: LiveProductionProps) {
     value: string,
   ) => {
     setAssignmentDrafts((previous) => {
+      // Start from the saved values so changing one field keeps the others.
+      const saved = measurements.find((m) => m.id === measurementId)
+
       const current = previous[measurementId] ?? {
-        designer: '',
-        designerUsername: '',
-        printBranch: '',
-        cuttingBranch: '',
-        productionBranch: '',
+        designer: saved?.officeInfo.designer || '',
+        designerUsername: saved?.officeInfo.designerUsername || '',
+        printBranch: getBranch(saved?.officeInfo.printBranch),
+        cuttingBranch: getBranch(saved?.officeInfo.cuttingBranch),
+        productionBranch: getBranch(saved?.officeInfo.productionBranch),
       }
 
       return {
@@ -1069,7 +1078,12 @@ function LiveProduction({ user }: LiveProductionProps) {
     setError('')
 
     try {
-      await updateDoc(doc(db, 'measurements', measurement.id), { workStatus })
+      const dateField = workStatus === 'Dropped' ? 'droppedAt' : 'finishedAt'
+
+      await updateDoc(doc(db, 'measurements', measurement.id), {
+        workStatus,
+        [dateField]: Timestamp.now(),
+      })
     } catch (statusError) {
       console.error('Error updating work status:', statusError)
       setError(
@@ -1139,6 +1153,24 @@ function LiveProduction({ user }: LiveProductionProps) {
     [filteredMeasurements],
   )
 
+  // Newest finished date first
+  const finishedWorks = useMemo(
+    () =>
+      filteredMeasurements
+        .filter((m) => m.workStatus === 'Completely finished')
+        .sort((a, b) => getTime(b.finishedAt) - getTime(a.finishedAt)),
+    [filteredMeasurements],
+  )
+
+  // Newest dropped date first
+  const droppedWorks = useMemo(
+    () =>
+      filteredMeasurements
+        .filter((m) => m.workStatus === 'Dropped')
+        .sort((a, b) => getTime(b.droppedAt) - getTime(a.droppedAt)),
+    [filteredMeasurements],
+  )
+
   // ===================================================
   // QUICK NAVIGATION FROM SUMMARY TABLES
   // ===================================================
@@ -1192,6 +1224,69 @@ function LiveProduction({ user }: LiveProductionProps) {
   )
 
   // ===================================================
+  // ID LINK (used by all summary tables)
+  // ===================================================
+
+  const renderIdLink = (measurement: MeasurementJob) => (
+    <button
+      type="button"
+      onClick={() => handleSummaryIdClick(measurement)}
+      style={{
+        border: 0,
+        padding: 0,
+        background: 'none',
+        color: '#2563eb',
+        fontWeight: 700,
+        textDecoration: 'underline',
+        cursor: 'pointer',
+      }}
+    >
+      {measurement.measurementId}
+    </button>
+  )
+
+  // ===================================================
+  // CLOSED TABLE (shared by Finished / Dropped)
+  // ===================================================
+
+  const renderClosedTable = (
+    rows: MeasurementJob[],
+    dateField: 'finishedAt' | 'droppedAt',
+    dateLabel: string,
+    emptyText: string,
+  ) => (
+    <div className="items-table-wrapper">
+      <table className="items-table">
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th>Customer Name</th>
+            <th>Phone Number</th>
+            <th>{dateLabel}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((measurement) => (
+            <tr key={`${dateField}-${measurement.id}`}>
+              <td>{renderIdLink(measurement)}</td>
+              <td>{measurement.customer.name || '-'}</td>
+              <td>{measurement.customer.phoneNumber || '-'}</td>
+              <td>{formatDate(measurement[dateField])}</td>
+            </tr>
+          ))}
+          {rows.length === 0 && (
+            <tr>
+              <td colSpan={4} style={{ textAlign: 'center' }}>
+                {emptyText}
+              </td>
+            </tr>
+          )}
+        </tbody>
+      </table>
+    </div>
+  )
+
+  // ===================================================
   // SUMMARY TABLE (shared by Confirmed / Non Confirmed)
   // ===================================================
 
@@ -1220,23 +1315,7 @@ function LiveProduction({ user }: LiveProductionProps) {
         <tbody>
           {rows.map((measurement) => (
             <tr key={`${keyPrefix}-${measurement.id}`}>
-              <td>
-                <button
-                  type="button"
-                  onClick={() => handleSummaryIdClick(measurement)}
-                  style={{
-                    border: 0,
-                    padding: 0,
-                    background: 'none',
-                    color: '#2563eb',
-                    fontWeight: 700,
-                    textDecoration: 'underline',
-                    cursor: 'pointer',
-                  }}
-                >
-                  {measurement.measurementId}
-                </button>
-              </td>
+              <td>{renderIdLink(measurement)}</td>
               <td>{measurement.customer.name || '-'}</td>
               <td>{measurement.customer.phoneNumber || '-'}</td>
               <td>
@@ -1392,6 +1471,44 @@ function LiveProduction({ user }: LiveProductionProps) {
             'DROPED',
             '#b91c1c',
             'Dropped',
+          )}
+        </section>
+
+        {/* FINISHED WORKS */}
+
+        <section className="department-section">
+          <div className="section-heading-row">
+            <div>
+              <h2>Finished Works</h2>
+              <p>Works that are completely finished.</p>
+            </div>
+            <strong>{finishedWorks.length} works</strong>
+          </div>
+
+          {renderClosedTable(
+            finishedWorks,
+            'finishedAt',
+            'Finished Date',
+            'No finished works found.',
+          )}
+        </section>
+
+        {/* DROPPED WORKS */}
+
+        <section className="department-section">
+          <div className="section-heading-row">
+            <div>
+              <h2>Dropped Works</h2>
+              <p>Works that have been dropped.</p>
+            </div>
+            <strong>{droppedWorks.length} works</strong>
+          </div>
+
+          {renderClosedTable(
+            droppedWorks,
+            'droppedAt',
+            'Dropped Date',
+            'No dropped works found.',
           )}
         </section>
 
