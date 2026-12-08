@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { ChangeEvent, FormEvent, useEffect, useRef, useState } from 'react'
 import {
   collection,
   doc,
@@ -10,16 +10,13 @@ import { db } from '../../firebase'
 import { useLocation, useNavigate } from 'react-router-dom'
 import './Department.css'
 
-type Branch =
-  | 'Kalpetta'
-  | 'Kondotty'
-  | 'Sulthan Bathery'
+// =========================================
+// TYPES
+// =========================================
 
-const BRANCHES: Branch[] = [
-  'Kalpetta',
-  'Kondotty',
-  'Sulthan Bathery',
-]
+type Branch = 'Kalpetta' | 'Kondotty' | 'Sulthan Bathery'
+
+const BRANCHES: Branch[] = ['Kalpetta', 'Kondotty', 'Sulthan Bathery']
 
 interface MeasurementLocationState {
   leadId?: string
@@ -38,7 +35,9 @@ interface MeasurementProps {
   }
 }
 
+// Item as it lives in the form (the photo is only uploaded when the measurement is saved)
 interface Item {
+  id: string // stable id: used for React keys, file inputs and image updates
   slNo: number
   name: string
   width: string
@@ -46,81 +45,142 @@ interface Item {
   qty: string
   price: string
   remarks: string
-  image: string
+  imageFile: File | null // shrunk photo waiting to be uploaded
+  imagePreview: string // local object URL for the preview
 }
 
-function Measurement({
-  user,
-}: MeasurementProps) {
+type TextField = 'name' | 'width' | 'height' | 'qty' | 'price' | 'remarks'
+
+// =========================================
+// HELPERS
+// =========================================
+
+const MAX_IMAGE_MB = 5
+const MAX_DIMENSION = 1600
+
+const newItemId = () =>
+  typeof crypto !== 'undefined' && 'randomUUID' in crypto
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2)}`
+
+// Serves a smaller, auto-converted (WebP/AVIF) version of the Cloudinary image.
+// Use this when DISPLAYING saved measurement images elsewhere in the app.
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
+const optimizedUrl = (url: string, width = 500) =>
+  url.includes('/upload/')
+    ? url.replace('/upload/', `/upload/f_auto,q_auto,w_${width}/`)
+    : url
+
+// Phone photos are often 4-8 MB. Shrink to max 1600px JPEG before upload.
+async function shrinkImage(file: File): Promise<File> {
+  try {
+    const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' })
+    const scale = Math.min(1, MAX_DIMENSION / Math.max(bitmap.width, bitmap.height))
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.round(bitmap.width * scale)
+    canvas.height = Math.round(bitmap.height * scale)
+
+    const context = canvas.getContext('2d')
+    if (context) {
+      // White background so transparent PNGs don't turn black as JPEG
+      context.fillStyle = '#ffffff'
+      context.fillRect(0, 0, canvas.width, canvas.height)
+      context.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
+    }
+    bitmap.close()
+
+    const blob = await new Promise<Blob | null>(resolve =>
+      canvas.toBlob(resolve, 'image/jpeg', 0.85),
+    )
+    if (!blob || blob.size >= file.size) return file
+    return new File([blob], file.name.replace(/\.[^.]+$/, '') + '.jpg', { type: 'image/jpeg' })
+  } catch {
+    return file
+  }
+}
+
+async function uploadToCloudinary(file: File, publicIdBase: string) {
+  const cloudName = import.meta.env.VITE_CLOUDINARY_CLOUD_NAME
+  const preset = import.meta.env.VITE_CLOUDINARY_UPLOAD_PRESET
+
+  if (!cloudName || !preset) {
+    throw new Error('Cloudinary is not configured. Check your .env file.')
+  }
+
+  const form = new FormData()
+  form.append('file', file)
+  form.append('upload_preset', preset)
+  // Timestamp avoids clashes on unsigned uploads
+  form.append('public_id', `${publicIdBase}-${Date.now()}`)
+
+  const response = await fetch(
+    `https://api.cloudinary.com/v1_1/${cloudName}/image/upload`,
+    { method: 'POST', body: form },
+  )
+
+  if (!response.ok) {
+    throw new Error('Image upload failed. Check the Cloudinary preset (must be Unsigned).')
+  }
+
+  const data = await response.json()
+  return { url: data.secure_url as string, publicId: data.public_id as string }
+}
+
+// =========================================
+// COMPONENT
+// =========================================
+
+function Measurement({ user }: MeasurementProps) {
   const location = useLocation()
   const navigate = useNavigate()
-  const locationState =
-    (location.state ?? {}) as MeasurementLocationState
+  const locationState = (location.state ?? {}) as MeasurementLocationState
 
   const [date, setDate] = useState('')
-
-  const [customerName, setCustomerName] =
-    useState('')
-
-  const [companyName, setCompanyName] =
-    useState('')
-
-  const [phoneNumber, setPhoneNumber] =
-    useState('')
-
-  const [whatsappNumber, setWhatsappNumber] =
-    useState('')
-
+  const [customerName, setCustomerName] = useState('')
+  const [companyName, setCompanyName] = useState('')
+  const [phoneNumber, setPhoneNumber] = useState('')
+  const [whatsappNumber, setWhatsappNumber] = useState('')
   const [place, setPlace] = useState('')
+  const [branch, setBranch] = useState<Branch | ''>('')
 
-  const [branch, setBranch] =
-    useState<Branch | ''>('')
+  const [items, setItems] = useState<Item[]>([])
 
-  const [items, setItems] =
-    useState<Item[]>([])
+  const [designJob, setDesignJob] = useState(false)
+  const [printJob, setPrintJob] = useState(false)
+  const [productionJob, setProductionJob] = useState(false)
+  const [cuttingJob, setCuttingJob] = useState(false)
 
-  const [designJob, setDesignJob] =
-    useState(false)
+  const [message, setMessage] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [savingStep, setSavingStep] = useState('')
 
-  const [printJob, setPrintJob] =
-    useState(false)
+  // Item ids whose photo is currently being shrunk
+  const [processingIds, setProcessingIds] = useState<string[]>([])
 
-  const [productionJob, setProductionJob] =
-    useState(false)
+  // One hidden file input per item, keyed by the item's stable id
+  const fileInputRefs = useRef<Record<string, HTMLInputElement | null>>({})
 
-  // CUTTING JOB
-  const [cuttingJob, setCuttingJob] =
-    useState(false)
+  // Always holds the latest items (used to free preview URLs on unmount)
+  const itemsRef = useRef<Item[]>([])
 
-  const [message, setMessage] =
-    useState('')
+  useEffect(() => {
+    itemsRef.current = items
+  }, [items])
 
-  const [saving, setSaving] =
-    useState(false)
-
-  /*
-   * Hidden file inputs.
-   *
-   * Each item gets its own file input.
-   * On mobile devices, accept="image/*"
-   * allows the device to provide camera/gallery
-   * options through the native picker.
-   */
-
-  const fileInputRefs =
-    useRef<(HTMLInputElement | null)[]>([])
+  useEffect(() => {
+    return () => {
+      itemsRef.current.forEach(item => {
+        if (item.imagePreview) URL.revokeObjectURL(item.imagePreview)
+      })
+    }
+  }, [])
 
   // =========================================
   // SET TODAY'S DATE
   // =========================================
 
   useEffect(() => {
-    const today = new Date()
-
-    const formattedDate =
-      today.toISOString().split('T')[0]
-
-    setDate(formattedDate)
+    setDate(new Date().toISOString().split('T')[0])
   }, [])
 
   // =========================================
@@ -128,22 +188,15 @@ function Measurement({
   // =========================================
 
   useEffect(() => {
-    if (locationState.customerName) {
-      setCustomerName(locationState.customerName)
-    }
+    if (locationState.customerName) setCustomerName(locationState.customerName)
 
     if (locationState.phoneNumber) {
       setPhoneNumber(locationState.phoneNumber)
       setWhatsappNumber(locationState.phoneNumber)
     }
 
-    if (locationState.place) {
-      setPlace(locationState.place)
-    }
-
-    if (locationState.branch) {
-      setBranch(locationState.branch)
-    }
+    if (locationState.place) setPlace(locationState.place)
+    if (locationState.branch) setBranch(locationState.branch)
   }, [
     locationState.customerName,
     locationState.phoneNumber,
@@ -152,280 +205,108 @@ function Measurement({
   ])
 
   // =========================================
-  // ADD ITEM
+  // ITEMS
   // =========================================
 
   const handleAddItem = () => {
-    const newItem: Item = {
-      slNo: items.length + 1,
-      name: '',
-      width: '',
-      height: '',
-      qty: '',
-      price: '',
-      remarks: '',
-      image: '',
-    }
-
-    setItems((previousItems) => [
+    setItems(previousItems => [
       ...previousItems,
-      newItem,
+      {
+        id: newItemId(),
+        slNo: previousItems.length + 1,
+        name: '',
+        width: '',
+        height: '',
+        qty: '',
+        price: '',
+        remarks: '',
+        imageFile: null,
+        imagePreview: '',
+      },
     ])
   }
 
-  // =========================================
-  // UPDATE ITEM
-  // =========================================
+  const handleItemChange = (id: string, field: TextField, value: string) => {
+    setItems(previousItems =>
+      previousItems.map(item => (item.id === id ? { ...item, [field]: value } : item)),
+    )
+  }
 
-  const handleItemChange = (
-    index: number,
-    field: keyof Item,
-    value: string,
-  ) => {
-    setItems((previousItems) =>
-      previousItems.map(
-        (item, itemIndex) => {
-          if (itemIndex !== index) {
-            return item
-          }
+  const handleRemoveItem = (id: string) => {
+    const target = items.find(item => item.id === id)
+    if (target?.imagePreview) URL.revokeObjectURL(target.imagePreview)
+    delete fileInputRefs.current[id]
 
-          return {
-            ...item,
-            [field]: value,
-          }
-        },
-      ),
+    setItems(previousItems =>
+      previousItems
+        .filter(item => item.id !== id)
+        .map((item, itemIndex) => ({ ...item, slNo: itemIndex + 1 })),
     )
   }
 
   // =========================================
-  // RESIZE IMAGE
+  // ITEM IMAGE (selected here, uploaded on save)
   // =========================================
 
-  /*
-   * Images from modern phones can be several MB.
-   * We resize them before storing them in Firestore.
-   */
-
-  const resizeImage = (
-    file: File,
-  ): Promise<string> => {
-    return new Promise(
-      (resolve, reject) => {
-        const reader = new FileReader()
-
-        reader.onload = () => {
-          const image = new Image()
-
-          image.onload = () => {
-            const maxWidth = 1000
-            const maxHeight = 1000
-
-            let width = image.width
-            let height = image.height
-
-            if (
-              width > maxWidth ||
-              height > maxHeight
-            ) {
-              const widthRatio =
-                maxWidth / width
-
-              const heightRatio =
-                maxHeight / height
-
-              const ratio = Math.min(
-                widthRatio,
-                heightRatio,
-              )
-
-              width = Math.round(
-                width * ratio,
-              )
-
-              height = Math.round(
-                height * ratio,
-              )
-            }
-
-            const canvas =
-              document.createElement(
-                'canvas',
-              )
-
-            canvas.width = width
-            canvas.height = height
-
-            const context =
-              canvas.getContext('2d')
-
-            if (!context) {
-              reject(
-                new Error(
-                  'Unable to process image.',
-                ),
-              )
-
-              return
-            }
-
-            context.drawImage(
-              image,
-              0,
-              0,
-              width,
-              height,
-            )
-
-            const compressedImage =
-              canvas.toDataURL(
-                'image/jpeg',
-                0.75,
-              )
-
-            resolve(
-              compressedImage,
-            )
-          }
-
-          image.onerror = () => {
-            reject(
-              new Error(
-                'Unable to load image.',
-              ),
-            )
-          }
-
-          image.src =
-            reader.result as string
-        }
-
-        reader.onerror = () => {
-          reject(
-            new Error(
-              'Unable to read image.',
-            ),
-          )
-        }
-
-        reader.readAsDataURL(file)
-      },
-    )
+  const handleSelectImage = (id: string) => {
+    fileInputRefs.current[id]?.click()
   }
 
-  // =========================================
-  // SELECT ITEM IMAGE
-  // =========================================
+  const handleImageChange = async (id: string, event: ChangeEvent<HTMLInputElement>) => {
+    const input = event.target
+    const picked = input.files?.[0] ?? null
+    input.value = '' // lets the same photo be picked again
+    if (!picked) return
 
-  const handleImageChange = async (
-    index: number,
-    event: React.ChangeEvent<HTMLInputElement>,
-  ) => {
-    const file =
-      event.target.files?.[0]
-
-    if (!file) {
+    if (!picked.type.startsWith('image/')) {
+      setMessage('Please select an image file.')
       return
     }
 
-    // Make sure the selected file is an image.
-    if (!file.type.startsWith('image/')) {
-      setMessage(
-        'Please select an image file.',
-      )
-
-      event.target.value = ''
-
-      return
-    }
+    setMessage('')
+    setProcessingIds(previous => [...previous, id])
 
     try {
-      const compressedImage =
-        await resizeImage(file)
+      const file = await shrinkImage(picked)
 
-      setItems((previousItems) =>
-        previousItems.map(
-          (item, itemIndex) => {
-            if (itemIndex !== index) {
-              return item
-            }
+      if (file.size > MAX_IMAGE_MB * 1024 * 1024) {
+        setMessage(`Image must be smaller than ${MAX_IMAGE_MB} MB.`)
+        return
+      }
 
-            return {
-              ...item,
-              image: compressedImage,
-            }
-          },
-        ),
-      )
+      const preview = URL.createObjectURL(file)
 
-      setMessage('')
-    } catch (error) {
-      console.error(
-        'Error processing image:',
-        error,
-      )
+      setItems(previousItems => {
+        const target = previousItems.find(item => item.id === id)
 
-      setMessage(
-        'Unable to process the selected image.',
-      )
-    }
+        // Item was removed while the photo was processing
+        if (!target) {
+          URL.revokeObjectURL(preview)
+          return previousItems
+        }
 
-    // Allows the user to select the same image again.
-    event.target.value = ''
-  }
+        if (target.imagePreview) URL.revokeObjectURL(target.imagePreview)
 
-  // =========================================
-  // OPEN IMAGE PICKER
-  // =========================================
-
-  const handleSelectImage = (
-    index: number,
-  ) => {
-    fileInputRefs.current[
-      index
-    ]?.click()
-  }
-
-  // =========================================
-  // REMOVE ITEM IMAGE
-  // =========================================
-
-  const handleRemoveImage = (
-    index: number,
-  ) => {
-    setItems((previousItems) =>
-      previousItems.map(
-        (item, itemIndex) => {
-          if (itemIndex !== index) {
-            return item
-          }
-
-          return {
-            ...item,
-            image: '',
-          }
-        },
-      ),
-    )
-  }
-
-  // =========================================
-  // REMOVE ITEM
-  // =========================================
-
-  const handleRemoveItem = (
-    index: number,
-  ) => {
-    setItems((previousItems) =>
-      previousItems
-        .filter(
-          (_, itemIndex) =>
-            itemIndex !== index,
+        return previousItems.map(item =>
+          item.id === id ? { ...item, imageFile: file, imagePreview: preview } : item,
         )
-        .map((item, itemIndex) => ({
-          ...item,
-          slNo: itemIndex + 1,
-        })),
+      })
+    } catch (error) {
+      console.error('Error processing image:', error)
+      setMessage('Unable to process the selected image.')
+    } finally {
+      setProcessingIds(previous => previous.filter(itemId => itemId !== id))
+    }
+  }
+
+  const handleRemoveImage = (id: string) => {
+    const target = items.find(item => item.id === id)
+    if (target?.imagePreview) URL.revokeObjectURL(target.imagePreview)
+
+    setItems(previousItems =>
+      previousItems.map(item =>
+        item.id === id ? { ...item, imageFile: null, imagePreview: '' } : item,
+      ),
     )
   }
 
@@ -433,11 +314,8 @@ function Measurement({
   // SUBMIT MEASUREMENT
   // =========================================
 
-  const handleSubmit = async (
-    event: React.FormEvent<HTMLFormElement>,
-  ) => {
+  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-
     setMessage('')
 
     // ---------------------------------------
@@ -445,251 +323,165 @@ function Measurement({
     // ---------------------------------------
 
     if (!customerName.trim()) {
-      setMessage(
-        'Please enter the customer name.',
-      )
-
+      setMessage('Please enter the customer name.')
       return
     }
 
     if (!phoneNumber.trim()) {
-      setMessage(
-        'Please enter the phone number.',
-      )
-
+      setMessage('Please enter the phone number.')
       return
     }
 
     if (items.length === 0) {
-      setMessage(
-        'Please add at least one item.',
-      )
-
+      setMessage('Please add at least one item.')
       return
     }
 
-    if (
-      !designJob &&
-      !printJob &&
-      !productionJob &&
-      !cuttingJob
-    ) {
-      setMessage(
-        'Please select at least one office job type.',
-      )
-
+    if (processingIds.length > 0) {
+      setMessage('Please wait, images are still being processed.')
       return
     }
 
-    // ---------------------------------------
-    // START SAVING
-    // ---------------------------------------
+    if (!designJob && !printJob && !productionJob && !cuttingJob) {
+      setMessage('Please select at least one office job type.')
+      return
+    }
 
     setSaving(true)
 
     try {
       // =====================================
-      // FIRESTORE COUNTER
+      // 1) UPLOAD IMAGES TO CLOUDINARY
       // =====================================
-      //
-      // This document stores the last
-      // generated Measurement number.
-      //
-      // Example:
-      //
-      // settings
-      //    measurementsCounter
-      //       lastNumber: 5
-      //
-      // Next ID will be M/6
-      //
-      // =====================================
+      // Done BEFORE the Firestore transaction (a transaction must not
+      // wait on slow network uploads, and it may be retried).
 
-      const counterRef = doc(
-        db,
-        'settings',
-        'measurementsCounter',
-      )
+      const itemsWithPhotos = items.filter(item => item.imageFile).length
 
-      // =====================================
-      // CREATE MEASUREMENT DOCUMENT REF
-      // =====================================
-
-      const measurementRef = doc(
-        collection(db, 'measurements'),
-      )
-
-      // =====================================
-      // FIRESTORE TRANSACTION
-      // =====================================
-
-      const measurementId =
-        await runTransaction(
-          db,
-          async (transaction) => {
-            // Read current counter
-            const counterSnapshot =
-              await transaction.get(
-                counterRef,
-              )
-
-            let nextNumber = 1
-
-            // If counter already exists
-            if (
-              counterSnapshot.exists()
-            ) {
-              const currentNumber =
-                counterSnapshot.data()
-                  .lastNumber
-
-              if (
-                typeof currentNumber ===
-                'number'
-              ) {
-                nextNumber =
-                  currentNumber + 1
-              }
-            }
-
-            // =================================
-            // UPDATE COUNTER
-            // =================================
-
-            transaction.set(
-              counterRef,
-              {
-                lastNumber:
-                  nextNumber,
-              },
-              {
-                merge: true,
-              },
-            )
-
-            // =================================
-            // GENERATE MEASUREMENT ID
-            // =================================
-
-            const generatedId =
-              `M/${nextNumber}`
-
-            // =================================
-            // MEASUREMENT DATA
-            // =================================
-
-            const measurement = {
-              // Measurement ID
-              measurementId:
-                generatedId,
-
-              // Measurement date
-              date,
-
-              // =================================
-              // CUSTOMER DETAILS
-              // =================================
-
-              customer: {
-                name:
-                  customerName.trim(),
-
-                companyName:
-                  companyName.trim(),
-
-                phoneNumber:
-                  phoneNumber.trim(),
-
-                whatsappNumber:
-                  whatsappNumber.trim(),
-
-                place:
-                  place.trim(),
-
-                branch,
-              },
-
-              // =================================
-              // ITEMS
-              // =================================
-
-              items,
-
-              // =================================
-              // OFFICE INFORMATION
-              // =================================
-
-              officeInfo: {
-                designJob,
-                printJob,
-                productionJob,
-                cuttingJob,
-              },
-
-              // =================================
-              // CUSTOMER ADVISER
-              // CURRENT LOGGED-IN USER
-              // =================================
-
-              customerAdviser: {
-                name: user.name,
-                username: user.username,
-              },
-
-              // =================================
-              // CREATED TIME
-              // =================================
-
-              createdAt:
-                Timestamp.now(),
-            }
-
-            // =================================
-            // SAVE MEASUREMENT
-            // =================================
-
-            transaction.set(
-              measurementRef,
-              measurement,
-            )
-
-            return generatedId
-          },
-        )
-
-      // =====================================
-      // LINK MEASUREMENT TO SCHEDULE
-      // =====================================
-
-      // When this measurement was opened from the
-      // Measurement Schedule page, save the generated
-      // measurement number back onto that schedule.
-      if (locationState.scheduleId) {
-        await updateDoc(
-          doc(
-            db,
-            'measurementSchedules',
-            locationState.scheduleId,
-          ),
-          {
-            measurementId,
-            status: 'Measurement Completed',
-            measurementCompletedAt:
-              Timestamp.now(),
-          },
+      if (itemsWithPhotos > 0) {
+        setSavingStep(
+          `Uploading ${itemsWithPhotos} image${itemsWithPhotos > 1 ? 's' : ''}...`,
         )
       }
 
+      const savedItems = await Promise.all(
+        items.map(async item => {
+          let imageUrl = ''
+          let imagePublicId = ''
+
+          if (item.imageFile) {
+            const uploaded = await uploadToCloudinary(
+              item.imageFile,
+              `measurement-item-${item.slNo}`,
+            )
+            imageUrl = uploaded.url
+            imagePublicId = uploaded.publicId
+          }
+
+          // Only plain data goes to Firestore (no File / preview URL / temp id).
+          // "image" keeps its old field name, but now holds the Cloudinary URL.
+          return {
+            slNo: item.slNo,
+            name: item.name,
+            width: item.width,
+            height: item.height,
+            qty: item.qty,
+            price: item.price,
+            remarks: item.remarks,
+            image: imageUrl,
+            imagePublicId,
+          }
+        }),
+      )
+
       // =====================================
-      // RESET FORM
+      // 2) FIRESTORE COUNTER + SAVE
       // =====================================
+      //
+      // settings/measurementsCounter { lastNumber: 5 } -> next ID is M/6
+
+      setSavingStep('Saving measurement...')
+
+      const counterRef = doc(db, 'settings', 'measurementsCounter')
+      const measurementRef = doc(collection(db, 'measurements'))
+
+      const measurementId = await runTransaction(db, async transaction => {
+        const counterSnapshot = await transaction.get(counterRef)
+
+        let nextNumber = 1
+
+        if (counterSnapshot.exists()) {
+          const currentNumber = counterSnapshot.data().lastNumber
+
+          if (typeof currentNumber === 'number') {
+            nextNumber = currentNumber + 1
+          }
+        }
+
+        transaction.set(counterRef, { lastNumber: nextNumber }, { merge: true })
+
+        const generatedId = `M/${nextNumber}`
+
+        transaction.set(measurementRef, {
+          measurementId: generatedId,
+          date,
+
+          customer: {
+            name: customerName.trim(),
+            companyName: companyName.trim(),
+            phoneNumber: phoneNumber.trim(),
+            whatsappNumber: whatsappNumber.trim(),
+            place: place.trim(),
+            branch,
+          },
+
+          items: savedItems,
+
+          officeInfo: {
+            designJob,
+            printJob,
+            productionJob,
+            cuttingJob,
+          },
+
+          // Current logged-in user
+          customerAdviser: {
+            name: user.name,
+            username: user.username,
+          },
+
+          createdAt: Timestamp.now(),
+        })
+
+        return generatedId
+      })
+
+      // =====================================
+      // 3) LINK MEASUREMENT TO SCHEDULE
+      // =====================================
+
+      if (locationState.scheduleId) {
+        await updateDoc(doc(db, 'measurementSchedules', locationState.scheduleId), {
+          measurementId,
+          status: 'Measurement Completed',
+          measurementCompletedAt: Timestamp.now(),
+        })
+      }
+
+      // =====================================
+      // 4) RESET FORM
+      // =====================================
+
+      items.forEach(item => {
+        if (item.imagePreview) URL.revokeObjectURL(item.imagePreview)
+      })
+      fileInputRefs.current = {}
 
       setCustomerName('')
       setCompanyName('')
       setPhoneNumber('')
       setWhatsappNumber('')
       setPlace('')
-
       setItems([])
 
       setDesignJob(false)
@@ -697,33 +489,20 @@ function Measurement({
       setProductionJob(false)
       setCuttingJob(false)
 
-      // Reset date to today
-      const today = new Date()
+      setDate(new Date().toISOString().split('T')[0])
 
-      setDate(
-        today
-          .toISOString()
-          .split('T')[0],
-      )
-
-      // =====================================
-      // SUCCESS MESSAGE
-      // =====================================
-
-      setMessage(
-        `Measurement ${measurementId} created successfully.`,
-      )
+      setMessage(`Measurement ${measurementId} created successfully.`)
     } catch (error) {
-      console.error(
-        'Error creating measurement:',
-        error,
-      )
+      console.error('Error creating measurement:', error)
 
       setMessage(
-        'Unable to create measurement. Please try again.',
+        error instanceof Error && error.message
+          ? error.message
+          : 'Unable to create measurement. Please try again.',
       )
     } finally {
       setSaving(false)
+      setSavingStep('')
     }
   }
 
@@ -733,25 +512,12 @@ function Measurement({
 
   return (
     <div className="department-page">
-
       <div className="department-container">
-
-        {/* =====================================
-            HEADER
-        ====================================== */}
-
+        {/* HEADER */}
         <div className="department-header measurement-page-header">
-
           <div>
-
-            <h1>
-              Measurement
-            </h1>
-
-            <p>
-              Create a new customer measurement
-            </p>
-
+            <h1>Measurement</h1>
+            <p>Create a new customer measurement</p>
           </div>
 
           <button
@@ -761,769 +527,364 @@ function Measurement({
           >
             ← Go to Home
           </button>
-
         </div>
 
         <form onSubmit={handleSubmit}>
-
-          {/* =====================================
-              SECTION 1 - CUSTOMER DETAILS
-          ====================================== */}
-
+          {/* SECTION 1 - CUSTOMER DETAILS */}
           <section className="department-section">
-
-            <h2>
-              1. Customer Details
-            </h2>
+            <h2>1. Customer Details</h2>
 
             <div className="form-grid">
-
-              {/* DATE */}
-
               <div className="input-group">
-
-                <label htmlFor="measurement-date">
-                  Date
-                </label>
-
+                <label htmlFor="measurement-date">Date</label>
                 <input
                   id="measurement-date"
                   type="date"
                   value={date}
-                  onChange={(event) =>
-                    setDate(
-                      event.target.value,
-                    )
-                  }
+                  onChange={event => setDate(event.target.value)}
                 />
-
               </div>
 
-              {/* CUSTOMER NAME */}
-
               <div className="input-group">
-
-                <label htmlFor="customer-name">
-                  Name of Customer
-                </label>
-
+                <label htmlFor="customer-name">Name of Customer</label>
                 <input
                   id="customer-name"
                   type="text"
                   placeholder="Enter customer name"
                   value={customerName}
-                  onChange={(event) =>
-                    setCustomerName(
-                      event.target.value,
-                    )
-                  }
+                  onChange={event => setCustomerName(event.target.value)}
                 />
-
               </div>
 
-              {/* COMPANY NAME */}
-
               <div className="input-group">
-
-                <label htmlFor="company-name">
-                  Name of Company
-                </label>
-
+                <label htmlFor="company-name">Name of Company</label>
                 <input
                   id="company-name"
                   type="text"
                   placeholder="Enter company name"
                   value={companyName}
-                  onChange={(event) =>
-                    setCompanyName(
-                      event.target.value,
-                    )
-                  }
+                  onChange={event => setCompanyName(event.target.value)}
                 />
-
               </div>
 
-              {/* PHONE */}
-
               <div className="input-group">
-
-                <label htmlFor="phone-number">
-                  Phone Number
-                </label>
-
+                <label htmlFor="phone-number">Phone Number</label>
                 <input
                   id="phone-number"
                   type="tel"
                   placeholder="Enter phone number"
                   value={phoneNumber}
-                  onChange={(event) =>
-                    setPhoneNumber(
-                      event.target.value,
-                    )
-                  }
+                  onChange={event => setPhoneNumber(event.target.value)}
                 />
-
               </div>
 
-              {/* WHATSAPP */}
-
               <div className="input-group">
-
-                <label htmlFor="whatsapp-number">
-                  WhatsApp Number
-                </label>
-
+                <label htmlFor="whatsapp-number">WhatsApp Number</label>
                 <input
                   id="whatsapp-number"
                   type="tel"
                   placeholder="Enter WhatsApp number"
                   value={whatsappNumber}
-                  onChange={(event) =>
-                    setWhatsappNumber(
-                      event.target.value,
-                    )
-                  }
+                  onChange={event => setWhatsappNumber(event.target.value)}
                 />
-
               </div>
 
-              {/* PLACE */}
-
               <div className="input-group">
-
-                <label htmlFor="place">
-                  Place
-                </label>
-
+                <label htmlFor="place">Place</label>
                 <input
                   id="place"
                   type="text"
                   placeholder="Enter place"
                   value={place}
-                  onChange={(event) =>
-                    setPlace(
-                      event.target.value,
-                    )
-                  }
+                  onChange={event => setPlace(event.target.value)}
                 />
-
               </div>
 
-              {/* BRANCH */}
-
               <div className="input-group">
-
-                <label htmlFor="measurement-branch">
-                  Branch
-                </label>
-
+                <label htmlFor="measurement-branch">Branch</label>
                 <select
                   id="measurement-branch"
                   value={branch}
-                  onChange={(event) =>
-                    setBranch(
-                      event.target.value as Branch | '',
-                    )
-                  }
+                  onChange={event => setBranch(event.target.value as Branch | '')}
                 >
-                  <option value="">
-                    Select branch
-                  </option>
+                  <option value="">Select branch</option>
 
-                  {BRANCHES.map((branchOption) => (
-                    <option
-                      key={branchOption}
-                      value={branchOption}
-                    >
+                  {BRANCHES.map(branchOption => (
+                    <option key={branchOption} value={branchOption}>
                       {branchOption}
                     </option>
                   ))}
                 </select>
-
               </div>
-
             </div>
-
           </section>
 
-
-          {/* =====================================
-              SECTION 2 - ITEMS DETAILS
-          ====================================== */}
-
+          {/* SECTION 2 - ITEMS DETAILS */}
           <section className="department-section">
-
             <div className="section-heading-row">
-
               <div>
-
-                <h2>
-                  2. Items Details
-                </h2>
-
-                <p>
-                  Add the items included in this
-                  measurement.
-                </p>
-
+                <h2>2. Items Details</h2>
+                <p>Add the items included in this measurement.</p>
               </div>
 
               <button
                 type="button"
                 className="add-item-button"
                 onClick={handleAddItem}
+                disabled={saving}
               >
                 + Add Item
               </button>
-
             </div>
 
-
             {items.length === 0 ? (
-
-              <div className="empty-items">
-
-                No items added yet.
-
-              </div>
-
+              <div className="empty-items">No items added yet.</div>
             ) : (
-
               <div className="items-table-wrapper">
-
                 <table className="items-table">
-
                   <thead>
-
                     <tr>
-
-                      <th>
-                        Sl No
-                      </th>
-
-                      <th>
-                        Name of Item
-                      </th>
-
-                      <th>
-                        Width
-                      </th>
-
-                      <th>
-                        Height
-                      </th>
-
-                      <th>
-                        Qty
-                      </th>
-
-                      <th>
-                        Price
-                      </th>
-
-                      <th>
-                        Remarks
-                      </th>
-
-                      <th>
-                        Image
-                      </th>
-
-                      <th>
-                        Action
-                      </th>
-
+                      <th>Sl No</th>
+                      <th>Name of Item</th>
+                      <th>Width</th>
+                      <th>Height</th>
+                      <th>Qty</th>
+                      <th>Price</th>
+                      <th>Remarks</th>
+                      <th>Image</th>
+                      <th>Action</th>
                     </tr>
-
                   </thead>
 
-
                   <tbody>
+                    {items.map(item => {
+                      const processing = processingIds.includes(item.id)
 
-                    {items.map(
-                      (item, index) => (
-
-                        <tr
-                          key={item.slNo}
-                        >
-
-            
-              {/* SL NO */}
-
-                          <td className="sl-number">
-
-                            {item.slNo}
-
-                          </td>
-
-
-                          {/* ITEM */}
+                      return (
+                        <tr key={item.id}>
+                          <td className="sl-number">{item.slNo}</td>
 
                           <td>
-
                             <input
                               type="text"
                               placeholder="Item name"
-                              value={
-                                item.name
-                              }
-                              onChange={(
-                                event,
-                              ) =>
-                                handleItemChange(
-                                  index,
-                                  'name',
-                                  event.target.value,
-                                )
+                              value={item.name}
+                              onChange={event =>
+                                handleItemChange(item.id, 'name', event.target.value)
                               }
                             />
-
                           </td>
 
-
-                          {/* WIDTH */}
-
                           <td>
-
                             <input
                               type="number"
                               min="0"
                               step="any"
                               placeholder="Width"
-                              value={
-                                item.width
-                              }
-                              onChange={(
-                                event,
-                              ) =>
-                                handleItemChange(
-                                  index,
-                                  'width',
-                                  event.target.value,
-                                )
+                              value={item.width}
+                              onChange={event =>
+                                handleItemChange(item.id, 'width', event.target.value)
                               }
                             />
-
                           </td>
 
-
-                          {/* HEIGHT */}
-
                           <td>
-
                             <input
                               type="number"
                               min="0"
                               step="any"
                               placeholder="Height"
-                              value={
-                                item.height
-                              }
-                              onChange={(
-                                event,
-                              ) =>
-                                handleItemChange(
-                                  index,
-                                  'height',
-                                  event.target.value,
-                                )
+                              value={item.height}
+                              onChange={event =>
+                                handleItemChange(item.id, 'height', event.target.value)
                               }
                             />
-
                           </td>
 
-
-                          {/* QTY */}
-
                           <td>
-
                             <input
                               type="number"
                               min="1"
                               placeholder="Qty"
-                              value={
-                                item.qty
-                              }
-                              onChange={(
-                                event,
-                              ) =>
-                                handleItemChange(
-                                  index,
-                                  'qty',
-                                  event.target.value,
-                                )
+                              value={item.qty}
+                              onChange={event =>
+                                handleItemChange(item.id, 'qty', event.target.value)
                               }
                             />
-
                           </td>
 
-
-                          {/* PRICE */}
-
                           <td>
-
                             <input
                               type="number"
                               min="0"
                               step="0.01"
                               placeholder="Price"
-                              value={
-                                item.price
-                              }
-                              onChange={(
-                                event,
-                              ) =>
-                                handleItemChange(
-                                  index,
-                                  'price',
-                                  event.target.value,
-                                )
+                              value={item.price}
+                              onChange={event =>
+                                handleItemChange(item.id, 'price', event.target.value)
                               }
                             />
-
                           </td>
 
-
-                          {/* REMARKS */}
-
                           <td>
-
                             <input
                               type="text"
                               placeholder="Remarks"
-                              value={
-                                item.remarks
-                              }
-                              onChange={(
-                                event,
-                              ) =>
-                                handleItemChange(
-                                  index,
-                                  'remarks',
-                                  event.target.value,
-                                )
+                              value={item.remarks}
+                              onChange={event =>
+                                handleItemChange(item.id, 'remarks', event.target.value)
                               }
                             />
-
                           </td>
 
-
-                          {/* =================================
-                              ITEM IMAGE
-                          ================================== */}
-
+                          {/* ITEM IMAGE (uploaded to Cloudinary when the measurement is saved) */}
                           <td>
-
                             <input
-                              ref={(element) => {
-                                fileInputRefs.current[
-                                  index
-                                ] = element
+                              ref={element => {
+                                fileInputRefs.current[item.id] = element
                               }}
                               type="file"
                               accept="image/*"
-                              onChange={(
-                                event,
-                              ) =>
-                                handleImageChange(
-                                  index,
-                                  event,
-                                )
-                              }
-                              style={{
-                                display:
-                                  'none',
-                              }}
+                              onChange={event => void handleImageChange(item.id, event)}
+                              style={{ display: 'none' }}
                             />
 
-
-                            {item.image ? (
-
+                            {processing ? (
+                              <span style={{ fontSize: '12px' }}>Processing...</span>
+                            ) : item.imagePreview ? (
                               <div
                                 style={{
-                                  display:
-                                    'flex',
-                                  flexDirection:
-                                    'column',
-                                  alignItems:
-                                    'center',
+                                  display: 'flex',
+                                  flexDirection: 'column',
+                                  alignItems: 'center',
                                   gap: '6px',
                                 }}
                               >
-
                                 <img
-                                  src={
-                                    item.image
-                                  }
+                                  src={item.imagePreview}
                                   alt={`Item ${item.slNo}`}
                                   style={{
-                                    width:
-                                      '70px',
-                                    height:
-                                      '70px',
-                                    objectFit:
-                                      'cover',
-                                    borderRadius:
-                                      '8px',
-                                    border:
-                                      '1px solid #ccc',
+                                    width: '70px',
+                                    height: '70px',
+                                    objectFit: 'cover',
+                                    borderRadius: '8px',
+                                    border: '1px solid #ccc',
                                   }}
                                 />
 
-
                                 <button
                                   type="button"
-                                  onClick={() =>
-                                    handleSelectImage(
-                                      index,
-                                    )
-                                  }
-                                  style={{
-                                    fontSize:
-                                      '12px',
-                                  }}
+                                  onClick={() => handleSelectImage(item.id)}
+                                  disabled={saving}
+                                  style={{ fontSize: '12px' }}
                                 >
                                   Change
                                 </button>
 
-
                                 <button
                                   type="button"
-                                  onClick={() =>
-                                    handleRemoveImage(
-                                      index,
-                                    )
-                                  }
-                                  style={{
-                                    fontSize:
-                                      '12px',
-                                    color:
-                                      '#d00',
-                                  }}
+                                  onClick={() => handleRemoveImage(item.id)}
+                                  disabled={saving}
+                                  style={{ fontSize: '12px', color: '#d00' }}
                                 >
                                   Remove
                                 </button>
-
                               </div>
-
                             ) : (
-
                               <button
                                 type="button"
                                 className="select-image-button"
-                                onClick={() =>
-                                  handleSelectImage(
-                                    index,
-                                  )
-                                }
+                                onClick={() => handleSelectImage(item.id)}
+                                disabled={saving}
                               >
                                 📷 Select Image
                               </button>
-
                             )}
-
                           </td>
 
-
-                          {/* REMOVE ITEM */}
-
                           <td>
-
                             <button
                               type="button"
                               className="remove-item-button"
-                              onClick={() =>
-                                handleRemoveItem(
-                                  index,
-                                )
-                              }
+                              onClick={() => handleRemoveItem(item.id)}
+                              disabled={saving}
                             >
                               Remove
                             </button>
-
                           </td>
-
                         </tr>
-
-                      ),
-                    )}
-
+                      )
+                    })}
                   </tbody>
-
                 </table>
-
               </div>
-
             )}
-
           </section>
 
-
-          {/* =====================================
-              SECTION 3 - OFFICE INFORMATION
-          ====================================== */}
-
+          {/* SECTION 3 - OFFICE INFORMATION */}
           <section className="department-section">
-
-            <h2>
-              3. Office Information
-            </h2>
+            <h2>3. Office Information</h2>
 
             <div className="job-options">
-
-              {/* DESIGN JOB */}
-
               <label className="checkbox-option">
-
                 <input
                   type="checkbox"
                   checked={designJob}
-                  onChange={(event) =>
-                    setDesignJob(
-                      event.target.checked,
-                    )
-                  }
+                  onChange={event => setDesignJob(event.target.checked)}
                 />
-
-                <span>
-                  Design Job
-                </span>
-
+                <span>Design Job</span>
               </label>
 
-
-              {/* PRINT JOB */}
-
               <label className="checkbox-option">
-
                 <input
                   type="checkbox"
                   checked={printJob}
-                  onChange={(event) =>
-                    setPrintJob(
-                      event.target.checked,
-                    )
-                  }
+                  onChange={event => setPrintJob(event.target.checked)}
                 />
-
-                <span>
-                  Print Job
-                </span>
-
+                <span>Print Job</span>
               </label>
-
-
-              {/* PRODUCTION JOB */}
 
               <label className="checkbox-option">
-
                 <input
                   type="checkbox"
-                  checked={
-                    productionJob
-                  }
-                  onChange={(event) =>
-                    setProductionJob(
-                      event.target.checked,
-                    )
-                  }
+                  checked={productionJob}
+                  onChange={event => setProductionJob(event.target.checked)}
                 />
-
-                <span>
-                  Production Job
-                </span>
-
+                <span>Production Job</span>
               </label>
-
-
-              {/* CUTTING JOB */}
 
               <label className="checkbox-option">
-
                 <input
                   type="checkbox"
-                  checked={
-                    cuttingJob
-                  }
-                  onChange={(event) =>
-                    setCuttingJob(
-                      event.target.checked,
-                    )
-                  }
+                  checked={cuttingJob}
+                  onChange={event => setCuttingJob(event.target.checked)}
                 />
-
-                <span>
-                  Cutting Job
-                </span>
-
+                <span>Cutting Job</span>
               </label>
-
             </div>
-
-
-            {/* =================================
-                CUSTOMER ADVISER
-            ================================== */}
 
             <div className="customer-adviser">
-
-              <label>
-                Customer Adviser
-              </label>
-
-              <input
-                type="text"
-                value={user.name}
-                readOnly
-              />
-
-              <small>
-                Logged in as{' '}
-                {user.username}
-              </small>
-
+              <label>Customer Adviser</label>
+              <input type="text" value={user.name} readOnly />
+              <small>Logged in as {user.username}</small>
             </div>
-
           </section>
 
+          {/* MESSAGE */}
+          {message && <div className="form-message">{message}</div>}
 
-          {/* =====================================
-              MESSAGE
-          ====================================== */}
-
-          {message && (
-
-            <div className="form-message">
-
-              {message}
-
-            </div>
-
-          )}
-
-
-          {/* =====================================
-              SUBMIT
-          ====================================== */}
-
+          {/* SUBMIT */}
           <div className="form-actions">
-
             <button
               type="submit"
               className="submit-job-button"
-              disabled={saving}
+              disabled={saving || processingIds.length > 0}
             >
-              {saving
-                ? 'Saving...'
-                : 'Create Measurement'}
+              {saving ? savingStep || 'Saving...' : 'Create Measurement'}
             </button>
-
           </div>
-
         </form>
-
       </div>
-
     </div>
   )
 }

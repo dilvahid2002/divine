@@ -15,6 +15,7 @@ import {
 
 import { useNavigate } from 'react-router-dom'
 import { db } from '../../firebase'
+import { ItemImage } from './ImageViewer'
 import './Department.css'
 
 // =====================================================
@@ -2095,18 +2096,11 @@ function LiveProduction({ user }: LiveProductionProps) {
                               <td>{item.remarks || '-'}</td>
                               <td>
                                 {item.image ? (
-                                  <a href={item.image} target="_blank" rel="noreferrer">
-                                    <img
-                                      src={item.image}
-                                      alt={item.name || 'Item'}
-                                      style={{
-                                        width: '80px',
-                                        height: '80px',
-                                        objectFit: 'cover',
-                                        borderRadius: '8px',
-                                      }}
-                                    />
-                                  </a>
+                                  <ItemImage
+                                    src={item.image}
+                                    alt={item.name || 'Item'}
+                                    fileName={`${measurement.measurementId}-item-${item.slNo ?? index + 1}`}
+                                  />
                                 ) : (
                                   <span>No image</span>
                                 )}
@@ -2354,18 +2348,12 @@ function LiveProduction({ user }: LiveProductionProps) {
 
                 {item.image && (
                   <div style={{ marginTop: '12px' }}>
-                    <a href={item.image} target="_blank" rel="noreferrer">
-                      <img
-                        src={item.image}
-                        alt={item.name || 'Item'}
-                        style={{
-                          width: '100px',
-                          height: '100px',
-                          objectFit: 'cover',
-                          borderRadius: '8px',
-                        }}
-                      />
-                    </a>
+                    <ItemImage
+                      src={item.image}
+                      alt={item.name || 'Item'}
+                      fileName={`${editingMeasurement.measurementId}-item-${index + 1}`}
+                      size={100}
+                    />
                   </div>
                 )}
               </div>
