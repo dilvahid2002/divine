@@ -14,6 +14,7 @@ import {
   updateDoc,
 } from 'firebase/firestore'
 import { db } from '../../firebase'
+import { ItemImage } from './ImageViewer'
 import './Department.css'
 
 interface SalesProps {
@@ -44,6 +45,8 @@ interface JobItem {
   remarks: string
   /* Set only when the item was picked from the price list */
   itemCode?: string
+  /* Cloudinary photo added in Job Order ('' / missing = none) */
+  image?: string
   [key: string]: unknown
 }
 
@@ -3096,6 +3099,10 @@ function Sales({ user }: SalesProps) {
                             <th>
                               Remarks
                             </th>
+
+                            <th>
+                              Image
+                            </th>
                           </tr>
 
                         </thead>
@@ -3136,6 +3143,18 @@ function Sales({ user }: SalesProps) {
 
                                 <td>
                                   {item.remarks}
+                                </td>
+
+                                <td>
+                                  {item.image ? (
+                                    <ItemImage
+                                      src={item.image}
+                                      alt={item.name || 'Item'}
+                                      fileName={`${order.orderId}-item-${item.slNo}`}
+                                    />
+                                  ) : (
+                                    <span>No image</span>
+                                  )}
                                 </td>
 
                               </tr>
@@ -3838,6 +3857,10 @@ function Sales({ user }: SalesProps) {
                     </th>
 
                     <th>
+                      Image
+                    </th>
+
+                    <th>
                       Action
                     </th>
                   </tr>
@@ -4074,6 +4097,19 @@ function Sales({ user }: SalesProps) {
                               )
                             }
                           />
+                        </td>
+
+                        <td>
+                          {item.image ? (
+                            <ItemImage
+                              src={item.image}
+                              alt={item.name || 'Item'}
+                              fileName={`${editingOrder.orderId}-item-${item.slNo}`}
+                              size={70}
+                            />
+                          ) : (
+                            <span>No image</span>
+                          )}
                         </td>
 
                         <td>

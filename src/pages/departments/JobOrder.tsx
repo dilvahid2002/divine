@@ -49,6 +49,18 @@ import { useEffect, useMemo, useRef, useState } from 'react'
       remarks: string
       /* Set only when the item was picked from the price list */
       itemCode?: string
+
+      /* Stable id: used for React keys, file inputs and image updates */
+      id: string
+
+      /* Saved Cloudinary photo ('' when there is none) */
+      image: string
+      imagePublicId: string
+
+      /* New photo waiting to be uploaded on save */
+      imageFile: File | null
+      /* Local object URL for that new photo */
+      imagePreview: string
     }
 
     interface Designer {
@@ -390,6 +402,131 @@ import { useEffect, useMemo, useRef, useState } from 'react'
       }
     }
 
+    /* =========================================
+      ITEM IMAGES (same flow as the Measurement page)
+    ========================================== */
+
+    const MAX_IMAGE_MB = 5
+    const MAX_DIMENSION = 1600
+
+    const newItemId = () =>
+      typeof crypto !== 'undefined' && 'randomUUID' in crypto
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2)}`
+
+    // Smaller, auto-converted version of a Cloudinary image for display
+    const optimizedUrl = (url: string, width = 500) =>
+      url.includes('/upload/')
+        ? url.replace('/upload/', `/upload/f_auto,q_auto,w_${width}/`)
+        : url
+
+    // Phone photos are often 4-8 MB. Shrink to max 1600px JPEG before upload.
+    async function shrinkImage(file: File): Promise<File> {
+      try {
+        const bitmap = await createImageBitmap(file, {
+          imageOrientation: 'from-image',
+        })
+        const scale = Math.min(
+          1,
+          MAX_DIMENSION / Math.max(bitmap.width, bitmap.height),
+        )
+        const canvas = document.createElement('canvas')
+        canvas.width = Math.round(bitmap.width * scale)
+        canvas.height = Math.round(bitmap.height * scale)
+
+        const context = canvas.getContext('2d')
+        if (context) {
+          // White background so transparent PNGs don't turn black as JPEG
+          context.fillStyle = '#ffffff'
+          context.fillRect(0, 0, canvas.width, canvas.height)
+          context.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
+        }
+        bitmap.close()
+
+        const blob = await new Promise<Blob | null>((resolve) =>
+          canvas.toBlob(resolve, 'image/jpeg', 0.85),
+        )
+        if (!blob || blob.size >= file.size) {
+          return file
+        }
+
+        return new File(
+          [blob],
+          file.name.replace(/\.[^.]+$/, '') + '.jpg',
+          { type: 'image/jpeg' },
+        )
+      } catch {
+        return file
+      }
+    }
+
+    async function uploadToCloudinary(
+      file: File,
+      publicIdBase: string,
+    ) {
+      const cloudName = import.meta.env.VITE_CLOUDINARY_CLOUD_NAME
+      const preset = import.meta.env.VITE_CLOUDINARY_UPLOAD_PRESET
+
+      if (!cloudName || !preset) {
+        throw new Error(
+          'Cloudinary is not configured. Check your .env file.',
+        )
+      }
+
+      const form = new FormData()
+      form.append('file', file)
+      form.append('upload_preset', preset)
+      // Timestamp avoids clashes on unsigned uploads
+      form.append('public_id', `${publicIdBase}-${Date.now()}`)
+
+      const response = await fetch(
+        `https://api.cloudinary.com/v1_1/${cloudName}/image/upload`,
+        { method: 'POST', body: form },
+      )
+
+      if (!response.ok) {
+        throw new Error(
+          'Image upload failed. Check the Cloudinary preset (must be Unsigned).',
+        )
+      }
+
+      const data = await response.json()
+
+      return {
+        url: data.secure_url as string,
+        publicId: data.public_id as string,
+      }
+    }
+
+    // Uploads new photos and returns plain data for Firestore
+    // (no File, preview URL or temporary id).
+    const uploadItemImages = (items: Item[]) =>
+      Promise.all(
+        items.map(async (item) => {
+          const {
+            id: _id,
+            imageFile,
+            imagePreview: _preview,
+            ...saved
+          } = item
+
+          if (!imageFile) {
+            return saved
+          }
+
+          const uploaded = await uploadToCloudinary(
+            imageFile,
+            `job-order-item-${item.slNo}`,
+          )
+
+          return {
+            ...saved,
+            image: uploaded.url,
+            imagePublicId: uploaded.publicId,
+          }
+        }),
+      )
+
     function JobOrder({ user }: JobOrderProps) {
       const navigate = useNavigate()
       const location = useLocation()
@@ -468,6 +605,39 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 
       const [items, setItems] =
         useState<Item[]>([])
+
+
+      /* =========================================
+        ITEM IMAGE STATE
+      ========================================== */
+
+      // Item ids whose photo is currently being shrunk
+      const [processingIds, setProcessingIds] =
+        useState<string[]>([])
+
+      const [savingStep, setSavingStep] =
+        useState('')
+
+      // One hidden file input per item, keyed by the item's id
+      const fileInputRefs =
+        useRef<Record<string, HTMLInputElement | null>>({})
+
+      // Latest items, used to free preview URLs on unmount
+      const itemsRef = useRef<Item[]>([])
+
+      useEffect(() => {
+        itemsRef.current = items
+      }, [items])
+
+      useEffect(() => {
+        return () => {
+          itemsRef.current.forEach((item) => {
+            if (item.imagePreview) {
+              URL.revokeObjectURL(item.imagePreview)
+            }
+          })
+        }
+      }, [])
 
 
       /* =========================================
@@ -1009,6 +1179,11 @@ import { useEffect, useMemo, useRef, useState } from 'react'
                       qty: String(item.qty ?? ''),
                       price: String(item.price ?? ''),
                       remarks: String(item.remarks ?? ''),
+                      id: newItemId(),
+                      image: String(item.image ?? ''),
+                      imagePublicId: String(item.imagePublicId ?? ''),
+                      imageFile: null,
+                      imagePreview: '',
                       ...(item.itemCode
                         ? { itemCode: String(item.itemCode) }
                         : {}),
@@ -1095,6 +1270,11 @@ import { useEffect, useMemo, useRef, useState } from 'react'
           qty: '',
           price: '',
           remarks: '',
+          id: newItemId(),
+          image: '',
+          imagePublicId: '',
+          imageFile: null,
+          imagePreview: '',
         }
 
         setItems(
@@ -1356,6 +1536,15 @@ import { useEffect, useMemo, useRef, useState } from 'react'
       const handleRemoveItem = (
         index: number,
       ) => {
+        const target = items[index]
+
+        if (target) {
+          if (target.imagePreview) {
+            URL.revokeObjectURL(target.imagePreview)
+          }
+
+          delete fileInputRefs.current[target.id]
+        }
         setItems(
           (previousItems) =>
             previousItems
@@ -1376,6 +1565,104 @@ import { useEffect, useMemo, useRef, useState } from 'react'
                     itemIndex + 1,
                 }),
               ),
+        )
+      }
+
+
+      /* =========================================
+        ITEM IMAGE (selected here, uploaded on save)
+      ========================================== */
+
+      const handleSelectImage = (id: string) => {
+        fileInputRefs.current[id]?.click()
+      }
+
+      const handleImageChange = async (
+        id: string,
+        event: React.ChangeEvent<HTMLInputElement>,
+      ) => {
+        const input = event.target
+        const picked = input.files?.[0] ?? null
+        input.value = '' // lets the same photo be picked again
+
+        if (!picked) {
+          return
+        }
+
+        if (!picked.type.startsWith('image/')) {
+          setMessage('Please select an image file.')
+          setMessageType('error')
+          return
+        }
+
+        setMessage('')
+        setProcessingIds((previous) => [...previous, id])
+
+        try {
+          const file = await shrinkImage(picked)
+
+          if (file.size > MAX_IMAGE_MB * 1024 * 1024) {
+            setMessage(
+              `Image must be smaller than ${MAX_IMAGE_MB} MB.`,
+            )
+            setMessageType('error')
+            return
+          }
+
+          const preview = URL.createObjectURL(file)
+
+          setItems((previousItems) => {
+            const target = previousItems.find(
+              (item) => item.id === id,
+            )
+
+            // Item was removed while the photo was processing
+            if (!target) {
+              URL.revokeObjectURL(preview)
+              return previousItems
+            }
+
+            if (target.imagePreview) {
+              URL.revokeObjectURL(target.imagePreview)
+            }
+
+            return previousItems.map((item) =>
+              item.id === id
+                ? { ...item, imageFile: file, imagePreview: preview }
+                : item,
+            )
+          })
+        } catch (error) {
+          console.error('Error processing image:', error)
+          setMessage('Unable to process the selected image.')
+          setMessageType('error')
+        } finally {
+          setProcessingIds((previous) =>
+            previous.filter((itemId) => itemId !== id),
+          )
+        }
+      }
+
+      // Clears both a newly picked photo and a saved one
+      const handleRemoveImage = (id: string) => {
+        const target = items.find((item) => item.id === id)
+
+        if (target?.imagePreview) {
+          URL.revokeObjectURL(target.imagePreview)
+        }
+
+        setItems((previousItems) =>
+          previousItems.map((item) =>
+            item.id === id
+              ? {
+                  ...item,
+                  image: '',
+                  imagePublicId: '',
+                  imageFile: null,
+                  imagePreview: '',
+                }
+              : item,
+          ),
         )
       }
 
@@ -1673,6 +1960,20 @@ import { useEffect, useMemo, useRef, useState } from 'react'
         }
 
 
+        if (processingIds.length > 0) {
+          setMessage(
+            'Please wait, images are still being processed.',
+          )
+
+          setMessageType('error')
+
+          return
+        }
+
+
+        const hasNewImages = items.some((item) => item.imageFile)
+
+
         /* -----------------------------------------
           START SAVING
         ------------------------------------------ */
@@ -1708,6 +2009,16 @@ import { useEffect, useMemo, useRef, useState } from 'react'
           try {
             const stockPlan = await prepareStockPlan()
 
+            // Upload BEFORE the transaction (it must not wait on
+            // slow uploads, and it may be retried)
+            if (hasNewImages) {
+              setSavingStep('Uploading images...')
+            }
+
+            const savedItems = await uploadItemImages(items)
+
+            setSavingStep('')
+
             await runTransaction(
               db,
               async (transaction) => {
@@ -1735,7 +2046,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
                   whatsappNumber.trim(),
                 'customer.place': place.trim(),
 
-                items,
+                items: savedItems,
 
                 'officeInfo.designJob': designJob,
                 'officeInfo.designer':
@@ -1796,12 +2107,16 @@ import { useEffect, useMemo, useRef, useState } from 'react'
             )
 
             setMessage(
-              'Unable to update the job order. Please try again.',
+              error instanceof Error &&
+                /image|Cloudinary/i.test(error.message)
+                ? error.message
+                : 'Unable to update the job order. Please try again.',
             )
 
             setMessageType('error')
           } finally {
             setSaving(false)
+            setSavingStep('')
           }
 
           return
@@ -1831,6 +2146,14 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 
           // Stock to take (asks about other branches if needed)
           const stockPlan = await prepareStockPlan()
+
+          if (hasNewImages) {
+            setSavingStep('Uploading images...')
+          }
+
+          const savedItems = await uploadItemImages(items)
+
+          setSavingStep('')
 
           let newOrderId = 1
 
@@ -1922,7 +2245,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
                     ITEMS
                   ========================== */
 
-                  items,
+                  items: savedItems,
 
 
                   /* =========================
@@ -2082,12 +2405,16 @@ import { useEffect, useMemo, useRef, useState } from 'react'
           )
 
           setMessage(
-            'Unable to create the job order. Please try again.',
-          )
+              error instanceof Error &&
+                /image|Cloudinary/i.test(error.message)
+                ? error.message
+                : 'Unable to create the job order. Please try again.',
+            )
 
           setMessageType('error')
         } finally {
           setSaving(false)
+          setSavingStep('')
         }
       }
 
@@ -2625,6 +2952,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
                       onClick={
                         handleAddItem
                       }
+                      disabled={saving}
                     >
                       + Add Item
                     </button>
@@ -2677,6 +3005,10 @@ import { useEffect, useMemo, useRef, useState } from 'react'
                             </th>
 
                             <th>
+                              Image
+                            </th>
+
+                            <th>
                               Action
                             </th>
 
@@ -2693,11 +3025,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
                               index,
                             ) => (
 
-                              <tr
-                                key={
-                                  item.slNo
-                                }
-                              >
+                              <tr key={item.id}>
 
                                 <td className="sl-number">
                                   {
@@ -2961,6 +3289,90 @@ import { useEffect, useMemo, useRef, useState } from 'react'
                                 </td>
 
 
+                                {/* ITEM IMAGE (uploaded to Cloudinary on save) */}
+                                <td>
+
+                                  <input
+                                    ref={(element) => {
+                                      fileInputRefs.current[item.id] = element
+                                    }}
+                                    type="file"
+                                    accept="image/*"
+                                    onChange={(event) =>
+                                      void handleImageChange(item.id, event)
+                                    }
+                                    style={{ display: 'none' }}
+                                  />
+
+                                  {processingIds.includes(item.id) ? (
+                                    <span style={{ fontSize: '12px' }}>
+                                      Processing...
+                                    </span>
+                                  ) : item.imagePreview || item.image ? (
+                                    <div
+                                      style={{
+                                        display: 'flex',
+                                        flexDirection: 'column',
+                                        alignItems: 'center',
+                                        gap: '6px',
+                                      }}
+                                    >
+                                      <img
+                                        src={
+                                          item.imagePreview ||
+                                          optimizedUrl(item.image, 200)
+                                        }
+                                        alt={`Item ${item.slNo}`}
+                                        style={{
+                                          width: '70px',
+                                          height: '70px',
+                                          objectFit: 'cover',
+                                          borderRadius: '8px',
+                                          border: '1px solid #ccc',
+                                        }}
+                                      />
+
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          handleSelectImage(item.id)
+                                        }
+                                        disabled={saving}
+                                        style={{ fontSize: '12px' }}
+                                      >
+                                        Change
+                                      </button>
+
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          handleRemoveImage(item.id)
+                                        }
+                                        disabled={saving}
+                                        style={{
+                                          fontSize: '12px',
+                                          color: '#d00',
+                                        }}
+                                      >
+                                        Remove
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      className="select-image-button"
+                                      onClick={() =>
+                                        handleSelectImage(item.id)
+                                      }
+                                      disabled={saving}
+                                    >
+                                      📷 Select Image
+                                    </button>
+                                  )}
+
+                                </td>
+
+
                                 <td>
 
                                   <button
@@ -2971,6 +3383,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
                                         index,
                                       )
                                     }
+                                    disabled={saving}
                                   >
                                     Remove
                                   </button>
@@ -3348,10 +3761,12 @@ import { useEffect, useMemo, useRef, useState } from 'react'
                   <button
                     type="submit"
                     className="submit-job-button"
-                    disabled={saving}
+                    disabled={saving || processingIds.length > 0}
                   >
                     {saving
-                      ? isEditMode
+                      ? savingStep
+                        ? savingStep
+                        : isEditMode
                         ? 'Saving Changes...'
                         : 'Creating Job Order...'
                       : isEditMode

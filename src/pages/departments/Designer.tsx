@@ -9,6 +9,7 @@ import {
   doc,
 } from 'firebase/firestore'
 import { db } from '../../firebase'
+import { ItemImage } from './ImageViewer'
 import './Department.css'
 
 interface DesignerProps {
@@ -42,6 +43,10 @@ interface DesignItem {
   qty: string
   price: string
   remarks: string
+
+  /* Cloudinary photo added in Job Order / Measurement */
+  image?: string
+  imagePublicId?: string
 
   designStatus?: 'pending' | 'finished' | 'na'
 }
@@ -232,6 +237,16 @@ const normalizeJobOrder = (
         remarks:
           getString(
             item?.remarks,
+          ),
+
+        image:
+          getString(
+            item?.image,
+          ),
+
+        imagePublicId:
+          getString(
+            item?.imagePublicId,
           ),
 
         designStatus:
@@ -467,6 +482,16 @@ const normalizeMeasurement = (
         remarks:
           getString(
             item?.remarks,
+          ),
+
+        image:
+          getString(
+            item?.image,
+          ),
+
+        imagePublicId:
+          getString(
+            item?.imagePublicId,
           ),
 
         designStatus:
@@ -1744,7 +1769,6 @@ function Designer({
               ? 'My Work'
               : 'Show All Work'}
           </button>
-              
 
         </div>
 
@@ -2504,6 +2528,10 @@ function Designer({
                                     </th>
 
                                     <th>
+                                      Image
+                                    </th>
+
+                                    <th>
                                       Design
                                     </th>
 
@@ -2567,6 +2595,18 @@ function Designer({
                                           <td>
                                             {item.remarks ||
                                               '-'}
+                                          </td>
+
+                                          <td>
+                                            {item.image ? (
+                                              <ItemImage
+                                                src={item.image}
+                                                alt={item.name || 'Item'}
+                                                fileName={`${getOrderId(order)}-item-${item.slNo ?? itemIndex + 1}`}
+                                              />
+                                            ) : (
+                                              <span>No image</span>
+                                            )}
                                           </td>
 
                                           <td>
